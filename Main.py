@@ -4,7 +4,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QLockFile
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QFontDatabase, QIcon
 from pathlib import Path
 from PySide6.QtWidgets import QMessageBox
 
@@ -22,19 +22,21 @@ def main() -> int:
     if check:
         save_json(Path(check), {"qtwidgets": True, "model": MODEL})
         return 0
-    app.setApplicationName("Qwen Local")
+    app.setApplicationName("Qwen Codex")
     app.setOrganizationName("QwenLocal")
     app.setOrganizationDomain("localhost")
+    icon_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "QwenCodex.ico"
+    app.setWindowIcon(QIcon(str(icon_path)))
     try:
         workspace = Workspace()
         lock = QLockFile(str(workspace.root / "app.lock"))
         lock.setStaleLockTime(0)
         if not lock.tryLock(100):
-            QMessageBox.information(None, "Qwen Local", "Qwen Local ya está abierto desde esta instalación.")
+            QMessageBox.information(None, "Qwen Codex", "Qwen Codex is already open from this installation.")
             return 0
         window = ChatWindow()
     except Exception as exc:
-        QMessageBox.critical(None, "Qwen Local", f"No se pudo abrir el almacenamiento local de la instalación. Elige una carpeta con permisos de escritura.\n\n{exc}")
+        QMessageBox.critical(None, "Qwen Codex", f"Could not open local installation storage. Choose a folder where you can write.\n\n{exc}")
         return 1
     if sys.platform == "win32":
         import ctypes

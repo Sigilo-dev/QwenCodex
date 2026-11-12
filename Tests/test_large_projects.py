@@ -126,7 +126,7 @@ def test_data_sampling_limits_model_context_but_replaces_every_record(tmp_path):
     assert ledger.current()["sampled_files"][str(path)] == 1200
     assert len(ledger.current()["reviews"]) <= 3
     assert ready[0]["_plan"].after[path].count(b"BendTextFlow") == 1200
-    assert "Qwen recibió hasta 3 muestras" in ledger.md_path.read_text(encoding="utf-8")
+    assert "Qwen received up to 3 samples" in ledger.md_path.read_text(encoding="utf-8")
 
 
 def test_inventory_exceeds_old_function_limit_and_keeps_complete_disk_index(tmp_path):
@@ -141,7 +141,7 @@ def test_inventory_exceeds_old_function_limit_and_keeps_complete_disk_index(tmp_
     assert len(ledger.state["functions"]) == 5000
     assert sum(1 for _ in (ledger.folder / "Functions.jsonl").open(encoding="utf-8")) == 5105
     ledger.state["units"] = [{"kind": "rename_symbol", "old": "f5104", "status": "pending", "reviews": []}]
-    assert "Definición detectada: f5104" in ledger.digest()
+    assert "Definition found: f5104" in ledger.digest()
 
 
 def test_inventory_accepts_more_than_10000_files_without_loading_a_project(tmp_path):
@@ -192,7 +192,7 @@ def test_new_matching_file_prevents_a_false_completed_status(tmp_path):
     ledger.applying()
     files.apply_changes(plan, history)
     (root / "late.ts").write_text("Old()")
-    with pytest.raises(FileAccessError, match="Quedan 1"):
+    with pytest.raises(FileAccessError, match="1 matches"):
         ledger.complete_current(files, history)
     assert ledger.state["status"] == "paused"
 
@@ -241,7 +241,7 @@ def test_full_access_uses_prompt_folder_and_new_chat_clears_all_context(tmp_path
     window.new_chat()
     assert window.client is not previous_client and not window.conversation
     assert not window.active_task and window.current_message is None
-    assert "≈ 0" in window.context_label.text() and not window.chat["use_memory"]
+    assert "Context ~0" in window.context_label.text() and not window.chat["use_memory"]
     window.client = Client()
     window.composer.setPlainText("Solo saluda")
     window.send_prompt()
@@ -305,5 +305,5 @@ def test_proposal_cannot_escape_the_current_task_into_another_authorized_folder(
     errors = []
     worker.failed.connect(errors.append)
     worker.run()
-    assert errors and "fuera del ámbito" in errors[0]
+    assert errors and "outside this task's declared scope" in errors[0]
     assert not (other / "outside.py").exists()

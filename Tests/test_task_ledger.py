@@ -66,8 +66,8 @@ def test_inventory_then_fresh_context_per_function_and_restart_after_commit(tmp_
     assert reopened.state["status"] == "completed"
     assert "def NewFirst" in path.read_text() and "return NewSecond()" in path.read_text()
     assert all(len(messages) == 2 and messages[0]["role"] == "system" and messages[1]["role"] == "user" for messages in client.messages)
-    assert "Completado: First" in client.messages[-1][1]["content"]
-    assert "0 coincidencias antiguas restantes" in reopened.md_path.read_text(encoding="utf-8")
+    assert "Completed: First" in client.messages[-1][1]["content"]
+    assert "0 old matches remain" in reopened.md_path.read_text(encoding="utf-8")
     assert not list(root.glob("Task.md"))
 
 
@@ -83,7 +83,7 @@ def test_review_warnings_require_a_real_path_and_excerpt(tmp_path):
 
     class Client:
         def chat(self, messages, *args, **kwargs):
-            assert "Python lee los archivos" in messages[0]["content"]
+            assert "Python reads the files" in messages[0]["content"]
             assert ledger.state["prompt"] in messages[1]["content"]
             return {"summary": "Revisión de usos", "_ollama": {"prompt_eval_count": 900}, "uncertainties": [
                 {"path": str(path), "evidence": "return Second()", "message": "Revisar la llamada a Second."},
@@ -101,10 +101,10 @@ def test_review_warnings_require_a_real_path_and_excerpt(tmp_path):
     assert result["_context_tokens_used"] == 900 and result["_context_chars"] > 0
     assert "Revisar la llamada" in result["message"]
     assert "No puedo verificar hashes" not in result["message"]
-    assert "sin evidencia verificable" in result["message"]
+    assert "without verifiable evidence" in result["message"]
     review = ledger.current()["reviews"][0]
     assert len(review["uncertainties"]) == 1 and review["unverified_warnings"] == 2
-    assert "2 aviso(s)" in ledger.md_path.read_text(encoding="utf-8")
+    assert "2 model warning(s)" in ledger.md_path.read_text(encoding="utf-8")
 
 
 def test_task_cannot_expand_to_another_authorized_project(tmp_path):
@@ -114,7 +114,7 @@ def test_task_cannot_expand_to_another_authorized_project(tmp_path):
     path = other / "other.py"
     path.write_text("First()")
     files.authorize_root(other)
-    with pytest.raises(FileAccessError, match="ámbito"):
+    with pytest.raises(FileAccessError, match="scope"):
         ledger.set_operations([{"operation": "replace_all", "path": str(other), "old_text": "First", "new_text": "NewFirst"}], files)
     assert path.read_text() == "First()"
 
@@ -127,7 +127,7 @@ def test_resume_refuses_external_changes_to_previously_verified_files(tmp_path):
     files.apply_changes(plan, history)
     ledger.complete_current(files, history)
     path.write_text(path.read_text() + "# user change\n")
-    with pytest.raises(FileAccessError, match="cambiaron"):
+    with pytest.raises(FileAccessError, match="changed"):
         ledger.resume(files, history)
 
 

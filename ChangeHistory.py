@@ -25,7 +25,7 @@ class ChangeHistory:
 
     def _new_entry(self, label: str) -> tuple[dict, Path]:
         if self.pending:
-            raise RuntimeError("Recupera la operación interrumpida antes de continuar.")
+            raise RuntimeError("Recover the interrupted operation before continuing.")
         operation_id = uuid.uuid4().hex
         folder = self.backups_dir / operation_id
         folder.mkdir()
@@ -62,7 +62,7 @@ class ChangeHistory:
                 return destination
             shutil.copytree(operation["path"], snapshot, symlinks=True, copy_function=durable_copy)
             if tree_fingerprint(snapshot) != operation["fingerprint"]:
-                raise RuntimeError("El respaldo de carpeta no coincide con la vista previa.")
+                raise RuntimeError("The folder backup does not match the preview.")
         self._manifest["entries"].append(entry)
         self._save()
         return entry
@@ -114,19 +114,19 @@ class ChangeHistory:
             return None
         path = (self.storage_dir / backup).resolve()
         if not path.is_relative_to(self.backups_dir.resolve()):
-            raise RuntimeError("Ruta de respaldo inválida.")
+            raise RuntimeError("Invalid backup path.")
         data = path.read_bytes()
         if sha256(data) != item["sha256"]:
-            raise RuntimeError("El respaldo está dañado; se conserva el archivo actual.")
+            raise RuntimeError("The backup is damaged; the current file was preserved.")
         return data
 
     def undo(self, restore_callback, directory_callback=None):
         if not self.can_undo:
-            raise RuntimeError("No hay cambios para deshacer o hay una recuperación pendiente.")
+            raise RuntimeError("There are no changes to undo or recovery is pending.")
         entry = self._last()
         if "directory" in entry:
             if directory_callback is None:
-                raise RuntimeError("Falta la validación de carpetas.")
+                raise RuntimeError("Folder validation is missing.")
             entry["state"] = "undoing"
             self._save()
             try:
@@ -140,7 +140,7 @@ class ChangeHistory:
                 path, expected = Path(item["path"]), item["sha256"]
                 if (expected is None and path.exists()) or (expected is not None and (
                         not path.is_file() or sha256(path.read_bytes()) != expected)):
-                    raise RuntimeError(f"El archivo cambió después de la operación: {path}")
+                    raise RuntimeError(f"The file changed after the operation: {path}")
             before = {Path(item["path"]): self._backup_bytes(item) for item in entry["before"]}
             entry["state"] = "undoing"
             self._save()
@@ -163,14 +163,14 @@ class ChangeHistory:
                     if destination.exists() and not source.exists():
                         files.undo_directory(operation)
                     elif not source.is_dir() or destination.exists() or tree_fingerprint(source) != operation["fingerprint"]:
-                        raise RuntimeError("La carpeta cambió durante la interrupción; revisa el respaldo manualmente.")
+                        raise RuntimeError("The folder changed during interruption; review the backup manually.")
             else:
                 after = {item["path"]: item["sha256"] for item in entry["after"]}
                 for item in entry["before"]:
                     path = files.require_authorized(item["path"])
                     actual = sha256(path.read_bytes()) if path.is_file() else None
                     if actual not in {item["sha256"], after.get(str(path))} or path.is_dir():
-                        raise RuntimeError(f"No se sobrescribe un cambio ajeno: {path}")
+                        raise RuntimeError(f"An unrelated change will not be overwritten: {path}")
                 files._restore({Path(item["path"]): self._backup_bytes(item) for item in entry["before"]}, {})
             entry["state"] = "recovered"
             self._save()

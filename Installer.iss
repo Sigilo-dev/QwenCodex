@@ -1,33 +1,33 @@
-#define AppVersion "0.2.5"
+#define AppVersion "0.2.6"
 [Setup]
 AppId={{267C9A29-3A63-4CDA-A422-50EB480691BC}
-AppName=Qwen Local
+AppName=Qwen Codex
 AppVersion={#AppVersion}
 AppPublisher=Sigilo-dev
 AppPublisherURL=https://github.com/Sigilo-dev/QwenCodex
 DefaultDirName={code:DefaultDirectory}
-DefaultGroupName=Qwen Local
+DefaultGroupName=Qwen Codex
 DisableDirPage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=release
-OutputBaseFilename=QwenLocal-Setup-{#AppVersion}
+OutputBaseFilename=QwenCodex-Setup-{#AppVersion}
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-UninstallDisplayIcon={app}\QwenLocal.exe
+UninstallDisplayIcon={app}\QwenCodex.exe
 
 [Languages]
-Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Crear acceso directo en el escritorio"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
-Source: "dist\QwenLocal\*"; DestDir: "{app}"; Excludes: "LocalWorkspace\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\QwenCodex\*"; DestDir: "{app}"; Excludes: "LocalWorkspace\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Instructions.md"; DestDir: "{app}"; Flags: onlyifdoesntexist
@@ -35,15 +35,16 @@ Source: "{code:RuntimeSource}\OllamaRuntime\*"; DestDir: "{app}\OllamaRuntime"; 
 Source: "{code:RuntimeSource}\models\*"; DestDir: "{app}\models"; Flags: external onlyifdoesntexist recursesubdirs createallsubdirs skipifsourcedoesntexist uninsneveruninstall; Check: CopyRuntime
 
 [Icons]
-Name: "{group}\Qwen Local"; Filename: "{app}\QwenLocal.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Qwen Local"; Filename: "{app}\QwenLocal.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Qwen Codex"; Filename: "{app}\QwenCodex.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\Qwen Codex"; Filename: "{app}\QwenCodex.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [InstallDelete]
 Type: files; Name: "{app}\_internal\icuuc.dll"
 Type: files; Name: "{app}\_internal\ucrtbase.dll"
+Type: files; Name: "{app}\QwenLocal.exe"
 
 [Run]
-Filename: "{app}\QwenLocal.exe"; Description: "Abrir Qwen Local"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\QwenCodex.exe"; Description: "Launch Qwen Codex"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var
@@ -71,16 +72,16 @@ end;
 
 procedure InitializeWizard;
 begin
-  EnginePage := CreateInputDirPage(wpSelectDir, 'Motor local de Ollama',
-    'Opcional: copiar el motor y modelo que ya tienes en este equipo',
-    'La app incluye Python y PySide6. Puedes copiar OllamaRuntime y models desde una instalación local. No se copian chats ni proyectos. Si omites este paso, usará Ollama en localhost.', False, '');
-  EnginePage.Add('Carpeta que contiene OllamaRuntime y models:');
+  EnginePage := CreateInputDirPage(wpSelectDir, 'Local Ollama engine',
+    'Optional: copy the engine and model already available on this computer',
+    'The app includes Python and PySide6. You can copy OllamaRuntime and models from a local installation. Chats and cloned repositories are not copied. If skipped, Ollama on localhost will be used.', False, '');
+  EnginePage.Add('Folder containing OllamaRuntime and models:');
   EnginePage.Values[0] := ExpandConstant('{param:RuntimeSource|E:\QwenCodex}');
   EngineCheck := TNewCheckBox.Create(WizardForm);
   EngineCheck.Parent := EnginePage.Surface;
   EngineCheck.Top := EnginePage.Edits[0].Top + EnginePage.Edits[0].Height + ScaleY(20);
   EngineCheck.Width := EnginePage.SurfaceWidth;
-  EngineCheck.Caption := 'Copiar motor y modelo a la carpeta de instalación (aprox. 9 GB)';
+  EngineCheck.Caption := 'Copy the engine and model into the installation folder (about 9 GB)';
   EngineCheck.Checked := FileExists(EnginePage.Values[0] + '\OllamaRuntime\ollama.exe') and DirExists(EnginePage.Values[0] + '\models');
 end;
 
@@ -89,12 +90,12 @@ begin
   Result := True;
   if (CurPageID = EnginePage.ID) and EngineCheck.Checked then begin
     Result := FileExists(EnginePage.Values[0] + '\OllamaRuntime\ollama.exe') and DirExists(EnginePage.Values[0] + '\models');
-    if not Result then MsgBox('Selecciona una carpeta que contenga OllamaRuntime\ollama.exe y models o desmarca la copia.', mbError, MB_OK);
+    if not Result then MsgBox('Choose a folder containing OllamaRuntime\ollama.exe and models, or uncheck copying.', mbError, MB_OK);
   end;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
-  Result := MemoDirInfo + NewLine + NewLine + 'Chats, proyectos clonados, memoria y versiones: ' + ExpandConstant('{app}\LocalWorkspace') + NewLine +
-    'Estos datos se conservan al desinstalar. El modelo es qwen3.5:9b. No hay funciones de voz.';
+  Result := MemoDirInfo + NewLine + NewLine + 'Chats, cloned repositories, memory, and versions: ' + ExpandConstant('{app}\LocalWorkspace') + NewLine +
+    'These files remain after uninstall. The model is qwen3.5:9b. Voice input is not included.';
 end;

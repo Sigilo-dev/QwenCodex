@@ -86,8 +86,8 @@ def test_result_never_claims_success_with_empty_path_list(tmp_path, monkeypatch)
     window = ui.ChatWindow()
     window.current_message = window._add_message("assistant", "Aplicando…")
     window._changes_applied([])
-    assert "Cambios aplicados" not in window.current_message.browser.toPlainText()
-    assert "pendiente de comprobación" in window.current_message.browser.toPlainText()
+    assert "Changes applied" not in window.current_message.browser.toPlainText()
+    assert "Result needs verification" in window.current_message.browser.toPlainText()
     window.close()
     app.processEvents()
 
@@ -123,12 +123,12 @@ def test_inline_review_waits_keeps_external_grant_and_restores_saved_diff(tmp_pa
         time.sleep(0.005)
     assert not window._busy()
     assert path.read_bytes() == b"New()\n" and len(window.history.entries) == 1
-    assert "1 rutas afectadas" in window.current_message.text
+    assert "1 paths affected" in window.current_message.text
     chat_id = window.chat["id"]
     messages = store.load_chat(chat_id)["messages"]
     assert messages[-1]["version_id"] == window.history.entries[-1]["id"]
     window._load_chat(chat_id)
-    buttons = [button for button in window.findChildren(ui.QPushButton) if button.text() == "Ver cambios guardados"]
+    buttons = [button for button in window.findChildren(ui.QPushButton) if button.text() == "View saved changes"]
     assert len(buttons) == 1
     buttons[0].click()
     previews = window.findChildren(ui.DiffPreviewPanel)
@@ -166,7 +166,7 @@ def test_inline_cancel_and_changed_file_never_write_without_valid_approval(tmp_p
         app.processEvents()
         time.sleep(0.005)
     assert path.read_bytes() == b"External edit\n" and not window.history.entries
-    assert "No se completaron los cambios" in window.current_message.text
+    assert "Changes were not completed" in window.current_message.text
     window.close()
     app.processEvents()
 

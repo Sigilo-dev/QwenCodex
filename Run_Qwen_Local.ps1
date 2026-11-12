@@ -9,8 +9,8 @@ $serverProcess = $null
 $exitCode = 0
 
 if (-not (Test-Path -LiteralPath $python)) {
-    Write-Host "No encuentro el entorno Python del proyecto. Instala Requirements.txt en .venv." -ForegroundColor Red
-    Read-Host "Presiona Enter para cerrar"
+    Write-Host "The project Python environment was not found. Install Requirements.txt into .venv." -ForegroundColor Red
+    Read-Host "Press Enter to close"
     exit 1
 }
 
@@ -51,7 +51,7 @@ try {
                 }
             }
             if (-not $apiReady) {
-                Write-Host "Ollama no respondió; la app se abrirá y mostrará el estado del servicio." -ForegroundColor Yellow
+                Write-Host "Ollama did not respond. The app will open and show the service status." -ForegroundColor Yellow
             }
         }
     }
@@ -59,8 +59,8 @@ try {
     & $python (Join-Path $root "Main.py")
     $exitCode = $LASTEXITCODE
 } catch {
-    Write-Host "Qwen Local no pudo iniciarse: $_" -ForegroundColor Red
-    Read-Host "Presiona Enter para cerrar"
+    Write-Host "Qwen Codex could not start: $_" -ForegroundColor Red
+    Read-Host "Press Enter to close"
     $exitCode = 1
 } finally {
     if ($started -and $serverProcess -and -not $serverProcess.HasExited) {

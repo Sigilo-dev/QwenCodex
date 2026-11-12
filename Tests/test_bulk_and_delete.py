@@ -49,7 +49,7 @@ def test_delete_rejects_wrong_hash_and_external_path(tmp_path):
     path.write_bytes(b"keep")
     with pytest.raises(FileAccessError, match="SHA256"):
         files.prepare_changes([{"operation": "delete", "path": str(path), "expected_sha256": "0" * 64}])
-    with pytest.raises(FileAccessError, match="fuera"):
+    with pytest.raises(FileAccessError, match="outside"):
         files.prepare_changes([{"operation": "delete", "path": str(tmp_path / "outside.py"), "expected_sha256": "0" * 64}])
     assert path.read_bytes() == b"keep" and not history.entries
 

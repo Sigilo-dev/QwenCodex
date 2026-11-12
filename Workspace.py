@@ -51,8 +51,8 @@ class Workspace:
             if isinstance(value, dict):
                 return value
         except (ValueError, OSError) as exc:
-            raise RuntimeError(f"No se puede leer {path}. Se conserva el archivo para recuperación: {exc}") from exc
-        raise RuntimeError(f"Datos locales no válidos: {path}")
+            raise RuntimeError(f"Could not read {path}. The file was preserved for recovery: {exc}") from exc
+        raise RuntimeError(f"Invalid local data: {path}")
 
     def save(self):
         save_json(self.state_path, self.state)
@@ -65,13 +65,13 @@ class Workspace:
         self.save()
 
     def new_chat(self, project: str = "") -> dict:
-        return {"id": uuid.uuid4().hex, "title": "Nueva conversación", "project": project,
+        return {"id": uuid.uuid4().hex, "title": "New Chat", "project": project,
                 "messages": [], "draft": "", "updated_at": "", "memory": "", "use_memory": False}
 
     def save_chat(self, chat: dict):
         chat_id = chat.get("id", "")
         if not isinstance(chat_id, str) or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):
-            raise ValueError("Identificador de chat inválido.")
+            raise ValueError("Invalid chat identifier.")
         chat["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_json(self.chats_dir / f"{chat['id']}.json", chat)
         self.state["last_chat"] = chat["id"]
@@ -79,13 +79,30 @@ class Workspace:
 
     def load_chat(self, chat_id: str) -> dict:
         if not chat_id or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):
-            raise ValueError("Identificador de chat inválido.")
+            raise ValueError("Invalid chat identifier.")
         chat = self.read_json(self.chats_dir / f"{chat_id}.json", {})
         if chat and (chat.get("id") != chat_id or not isinstance(chat.get("messages"), list)
                      or any(not isinstance(item, dict) or item.get("role") not in {"user", "assistant"}
                             or not isinstance(item.get("content"), str) for item in chat["messages"])):
-            raise ValueError("El archivo de chat no tiene un formato válido.")
+            raise ValueError("The chat file has an invalid format.")
         return chat
+
+    def delete_chat(self, chat_id: str) -> None:
+        """Delete one chat and its task ledger without following links."""
+        if not isinstance(chat_id, str) or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):
+            raise ValueError("Invalid chat identifier.")
+        root = self.chats_dir.resolve()
+        chat_file = self.chats_dir / f"{chat_id}.json"
+        task_dir = self.chats_dir / chat_id
+        for path in (chat_file, task_dir):
+            if path.is_symlink():
+                raise ValueError("Refusing to delete a chat path that is a symbolic link.")
+            if path.exists() and path.resolve().parent != root:
+                raise ValueError("Chat path escaped the local chat folder.")
+        if chat_file.exists():
+            chat_file.unlink()
+        if task_dir.is_dir():
+            shutil.rmtree(task_dir)
 
     def chats(self) -> list[dict]:
         result = []

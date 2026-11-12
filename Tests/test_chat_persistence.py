@@ -94,9 +94,9 @@ def test_ui_runs_two_checkpointed_blocks_and_resumes_after_undo(tmp_path, monkey
     assert all(unit["status"] == "verified" for unit in window.active_task.state["units"])
     assert "NewOne" in path.read_text() and "NewTwo" in path.read_text()
     assert len(reviews) == 2
-    applied_messages = [item["content"] for item in window.chat["messages"] if "**Cambios aplicados**" in item["content"]]
+    applied_messages = [item["content"] for item in window.chat["messages"] if "**Changes applied**" in item["content"]]
     assert len(applied_messages) == 2
-    assert all("1 rutas afectadas" in text and str(path) in text for text in applied_messages)
+    assert all("1 paths affected" in text and str(path) in text for text in applied_messages)
     window.undo_last()
     assert window.active_task.state["status"] == "paused"
     window._resume_task()

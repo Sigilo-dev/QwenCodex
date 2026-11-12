@@ -104,7 +104,7 @@ def test_worker_retries_once_and_prepares_local_bulk_diff_without_writing(tmp_pa
     assert not errors and client.calls == 2 and resets == [True]
     assert results[0]["_plan"].bulk
     assert path.read_text() == "OldName()\n"
-    assert any("Validando" in value for value in progress)
+    assert any("Validating" in value for value in progress)
 
 
 def test_worker_stops_after_second_malformed_response(tmp_path):

@@ -233,7 +233,7 @@ def test_clone_worker_never_overwrites_existing_destination(tmp_path, monkeypatc
     worker.run()
 
     assert results == []
-    assert errors and "no se sobrescribió" in errors[0]
+    assert errors and "not overwritten" in errors[0]
     assert calls == []
     assert (existing / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert list(root.iterdir()) == [existing]

@@ -55,9 +55,9 @@ def test_changed_folder_and_root_moves_are_rejected(tmp_path):
     (source / "a.txt").write_text("a")
     plan = files.prepare_changes([{"operation": "move", "path": str(source), "destination": str(root / "new")}])
     (source / "a.txt").write_text("changed")
-    with pytest.raises(FileAccessError, match="cambió"):
+    with pytest.raises(FileAccessError, match="changed"):
         files.apply_changes(plan, history)
-    with pytest.raises(FileAccessError, match="raíz"):
+    with pytest.raises(FileAccessError, match="root"):
         files.prepare_changes([{"operation": "move", "path": str(root), "destination": str(root / "other")}])
 
 
@@ -66,7 +66,7 @@ def test_mkdir_undo_does_not_remove_new_user_files(tmp_path):
     folder = root / "created"
     files.apply_changes(files.prepare_changes([{"operation": "mkdir", "path": str(folder)}]), history)
     (folder / "mine.txt").write_text("user")
-    with pytest.raises(FileAccessError, match="contiene"):
+    with pytest.raises(FileAccessError, match="contains"):
         files.undo(history)
     assert (folder / "mine.txt").read_text() == "user"
 
@@ -104,7 +104,7 @@ def test_recovery_refuses_unrelated_changes(tmp_path):
     path = root / "a.txt"
     history.stage("interrupted", {path: b"old"}, {path: b"new"})
     path.write_bytes(b"user-change")
-    with pytest.raises(RuntimeError, match="ajeno"):
+    with pytest.raises(RuntimeError, match="unrelated"):
         history.recover(files)
     assert path.read_bytes() == b"user-change"
 
@@ -120,7 +120,7 @@ def test_changes_during_backup_are_preserved(tmp_path, monkeypatch):
         path.write_text("external")
         return entry
     monkeypatch.setattr(history, "stage", stage)
-    with pytest.raises(FileAccessError, match="respaldaba"):
+    with pytest.raises(FileAccessError, match="backed up"):
         files.apply_changes(plan, history)
     assert path.read_text() == "external"
 

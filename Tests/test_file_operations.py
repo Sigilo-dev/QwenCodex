@@ -73,7 +73,7 @@ def test_rejects_path_outside_authorized_root(tmp_path):
     outside = tmp_path / "outside.py"
     outside.write_text("secret = 1\n", encoding="utf-8")
 
-    with pytest.raises(FileAccessError, match="fuera"):
+    with pytest.raises(FileAccessError, match="outside"):
         service.prepare_changes([{
             "operation": "replace",
             "path": str(outside),
@@ -96,7 +96,7 @@ def test_detects_file_changed_after_preview(tmp_path):
     }])
     source.write_text("changed elsewhere\n", encoding="utf-8")
 
-    with pytest.raises(FileAccessError, match="cambió"):
+    with pytest.raises(FileAccessError, match="changed"):
         service.apply_changes(plan, history)
 
 
@@ -133,7 +133,7 @@ def test_undo_requires_reauthorizing_folder_after_restart(tmp_path):
     service.apply_changes(plan, history)
 
     fresh_service = FileOperations()
-    with pytest.raises(FileAccessError, match="fuera"):
+    with pytest.raises(FileAccessError, match="outside"):
         fresh_service.undo(ChangeHistory(tmp_path / "history"))
     assert source.read_text(encoding="utf-8") == "after\n"
 

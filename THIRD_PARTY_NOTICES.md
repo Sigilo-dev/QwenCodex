@@ -1,9 +1,9 @@
-# Dependencias distribuidas
+# Third-party notices
 
-Qwen Local incluye Python, PySide6/Qt, Shiboken y el cargador de PyInstaller.
+Qwen Codex bundles Python, PySide6/Qt, Shiboken, and the PyInstaller bootloader.
 
-- Python: licencia PSF; se adjunta su texto en Licenses/Python.txt. Fuentes: https://www.python.org/downloads/source/
-- PySide6, Shiboken y los módulos Qt: licencias de código abierto de sus respectivos paquetes, incluida LGPLv3. Textos LGPL/GPL adjuntos y avisos originales en Licenses. Fuentes y licencias: https://code.qt.io/cgit/pyside/pyside-setup.git/ y https://code.qt.io/cgit/qt/ . La versión usada está fijada en Requirements.txt. Las bibliotecas se distribuyen como DLL separadas, sustituibles por versiones compatibles; no se impide su modificación para depuración conforme a sus licencias.
-- PyInstaller: GPL con excepción para distribuir aplicaciones empaquetadas. https://pyinstaller.org/en/stable/license.html
+- Python is distributed under the PSF license. The license text is included in `Licenses/Python.txt`. Sources: https://www.python.org/downloads/source/
+- PySide6, Shiboken, and Qt modules are distributed under their respective open-source licenses, including LGPLv3. The applicable license texts and original notices are included in `Licenses`. Sources: https://code.qt.io/cgit/pyside/pyside-setup.git/ and https://code.qt.io/cgit/qt/
+- PyInstaller is distributed under the GPL with an exception for distributing bundled applications: https://pyinstaller.org/en/stable/license.html
 
-El instalador no distribuye pesos de Qwen ni Ollama; puede copiar una instalación local elegida por el usuario. Sus licencias y condiciones siguen siendo las del motor y modelo originales.
+The installer does not bundle Qwen weights or Ollama. It can copy an existing local engine/model selected by the user. Their licenses and terms remain those of the original engine and model.

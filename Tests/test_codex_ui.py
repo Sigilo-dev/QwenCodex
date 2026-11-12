@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+import ChatWindow as ui
+from Workspace import MODEL, Workspace
+
+
+def app_instance():
+    return QApplication.instance() or QApplication([])
+
+
+def test_composer_enter_sends_and_control_enter_adds_a_line():
+    app_instance()
+    composer = ui.Composer()
+    composer.setPlainText("first line")
+    cursor = composer.textCursor()
+    cursor.movePosition(cursor.MoveOperation.End)
+    composer.setTextCursor(cursor)
+    spy = QSignalSpy(composer.send_requested)
+
+    composer.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+    assert spy.count() == 1
+    assert composer.toPlainText() == "first line"
+
+    composer.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier))
+    assert composer.toPlainText() == "first line\n"
+
+
+def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, monkeypatch):
+    app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+
+    assert window.windowTitle() == "Qwen Codex"
+    assert not window.windowIcon().isNull()
+    assert not hasattr(window, "projects_list")
+    assert window.new_chat_button.text() == "New Chat"
+    assert window.findChild(type(window.chats_list), "") is not None
+    assert window.versions_button.text() == "Versions"
+    assert window.tasks_button.text() == "Plan by blocks"
+    assert window.settings_button.text() == "Context settings"
+    assert not hasattr(window, "undo_button")
+
+    window._update_status(False, [])
+    assert window.status_label.objectName() == "statusOffline"
+    assert "not ready" in window.status_label.toolTip()
+    window._update_status(True, [])
+    assert window.status_label.objectName() == "statusWarning"
+    assert MODEL in window.status_label.toolTip()
+    window._update_status(True, [MODEL])
+    assert window.status_label.objectName() == "statusOnline"
+    assert "ready" in window.status_label.toolTip()
+    window.close()
+
+
+def test_right_click_delete_removes_chat_and_task_notes(tmp_path, monkeypatch):
+    app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    chat = store.new_chat(str(store.projects_dir))
+    chat["messages"] = [{"role": "user", "content": "Keep this only until deletion."}]
+    store.save_chat(chat)
+    task_folder = store.chats_dir / chat["id"] / "Tasks" / ("a" * 32)
+    task_folder.mkdir(parents=True)
+    (task_folder / "Task.md").write_text("task", encoding="utf-8")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    window = ui.ChatWindow()
+    window._load_chat(chat["id"])
+
+    window._delete_chat(chat["id"])
+
+    assert not (store.chats_dir / f"{chat['id']}.json").exists()
+    assert not (store.chats_dir / chat["id"]).exists()
+    assert window.chat["id"] != chat["id"]
+    assert not window.conversation
+    window.close()
+
+
+def test_workspace_delete_rejects_invalid_chat_id(tmp_path):
+    store = Workspace(tmp_path / "LocalWorkspace")
+    try:
+        store.delete_chat("../outside")
+    except ValueError as exc:
+        assert "Invalid chat identifier" in str(exc)
+    else:
+        raise AssertionError("An invalid chat id must be rejected")
