@@ -706,8 +706,11 @@ class FileOperations:
             lines = difflib.unified_diff(cls._display(old).splitlines(keepends=True),
                 cls._display(new).splitlines(keepends=True),
                 fromfile=str(path) if old is not None else "/dev/null",
-                tofile=str(path) if new is not None else "/dev/null", lineterm="")
-            result[path] = "\n".join(lines)
+                tofile=str(path) if new is not None else "/dev/null", lineterm="\n")
+            # Diff content already carries line endings; joining with '\n' doubles them.
+            # Preserve the distinction between a final newline and an unterminated line.
+            result[path] = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                                   for line in lines)
         return result
 
     @staticmethod

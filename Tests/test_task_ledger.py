@@ -78,6 +78,35 @@ def test_editing_markdown_cannot_forge_a_completed_step(tmp_path):
     assert reopened.current()["status"] == "pending"
 
 
+def test_review_warnings_require_a_real_path_and_excerpt(tmp_path):
+    _, _, path, files, _, ledger = prepare(tmp_path)
+
+    class Client:
+        def chat(self, messages, *args, **kwargs):
+            assert "Python lee los archivos" in messages[0]["content"]
+            assert ledger.state["prompt"] in messages[1]["content"]
+            return {"summary": "Revisión de usos", "_ollama": {"prompt_eval_count": 900}, "uncertainties": [
+                {"path": str(path), "evidence": "return Second()", "message": "Revisar la llamada a Second."},
+                {"path": str(path), "evidence": "inventado", "message": "No puedo verificar hashes."},
+                {"path": str(path.parent / 'unknown.py'), "evidence": "return Second()", "message": "Aviso sin fuente."},
+            ]}
+
+    worker = TaskBlockWorker(ledger, files, Client(), "local", 8192, "Instrucciones")
+    results, errors = [], []
+    worker.completed.connect(results.append)
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert not errors
+    result = results[0]
+    assert result["_context_tokens_used"] == 900 and result["_context_chars"] > 0
+    assert "Revisar la llamada" in result["message"]
+    assert "No puedo verificar hashes" not in result["message"]
+    assert "sin evidencia verificable" in result["message"]
+    review = ledger.current()["reviews"][0]
+    assert len(review["uncertainties"]) == 1 and review["unverified_warnings"] == 2
+    assert "2 aviso(s)" in ledger.md_path.read_text(encoding="utf-8")
+
+
 def test_task_cannot_expand_to_another_authorized_project(tmp_path):
     store, root, _, files, _, ledger = prepare(tmp_path)
     other = store.projects_dir / "another"

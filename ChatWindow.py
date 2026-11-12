@@ -12,7 +12,8 @@ from urllib.parse import parse_qs, quote
 from PySide6.QtCore import QPointF, QRectF, QThread, Qt, QEvent, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QCloseEvent, QFontDatabase, QFontMetrics, QIcon, QKeyEvent, QPainter,
-    QPainterPath, QPen, QPixmap, QTextLayout, QTextOption,
+    QPainterPath, QPen, QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+    QTextLayout, QTextOption, QPalette,
 )
 from PySide6.QtWidgets import (
     QAbstractScrollArea, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
@@ -197,6 +198,25 @@ class MarkdownBrowser(QTextBrowser):
 
     def set_message(self, markdown: str):
         self.setMarkdown(self.make_markdown_paths_clickable(markdown))
+        # Qt's default link palette can be nearly black on the dark Windows theme.
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Link, QColor("#a8c7fa"))
+        palette.setColor(QPalette.ColorRole.LinkVisited, QColor("#a8c7fa"))
+        self.setPalette(palette)
+        block = self.document().begin()
+        while block.isValid():
+            fragment = block.begin()
+            while not fragment.atEnd():
+                part = fragment.fragment()
+                if part.isValid() and part.charFormat().isAnchor():
+                    cursor = QTextCursor(self.document())
+                    cursor.setPosition(part.position())
+                    cursor.setPosition(part.position() + part.length(), QTextCursor.MoveMode.KeepAnchor)
+                    style = QTextCharFormat()
+                    style.setForeground(QColor("#a8c7fa"))
+                    cursor.mergeCharFormat(style)
+                fragment += 1
+            block = block.next()
         QTimer.singleShot(0, self._sync_document_size)
 
     def _sync_document_size(self):
@@ -242,6 +262,8 @@ class MessageWidget(QFrame):
         super().__init__(parent)
         self.role = role
         self.text = text
+        self.preview = None
+        self.version_id = None
         self.setObjectName("userMessage" if role == "user" else "assistantMessage")
         self.setMaximumWidth(920)
         self.setMinimumWidth(0)
@@ -380,34 +402,109 @@ class SettingsDialog(QDialog):
         return MODEL, self.turns_spin.value(), self.context_spin.value(), self.chunks_check.isChecked()
 
 
-class DiffPreviewDialog(QDialog):
+class DiffHighlighter(QSyntaxHighlighter):
+    def highlightBlock(self, text):
+        style = QTextCharFormat()
+        if text.startswith(("--- ", "+++ ", "### ", "@@")):
+            style.setForeground(QColor("#a8c7fa"))
+        elif text.startswith("+"):
+            style.setForeground(QColor("#a4d6ad"))
+            style.setBackground(QColor("#213127"))
+        elif text.startswith("-"):
+            style.setForeground(QColor("#edaaaa"))
+            style.setBackground(QColor("#382626"))
+        else:
+            return
+        self.setFormat(0, len(text), style)
+
+
+class DiffPreviewPanel(QFrame):
+    accepted = Signal()
+    rejected = Signal()
+
     def __init__(self, plan: PreparedChanges, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Revisar cambios")
-        self.resize(900, 650)
+        diffs = dict(plan.diffs)  # Retain the preview, not full before/after file snapshots.
+        self.setObjectName("changePreview")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(self)
-        label = QLabel(f"{plan.label} · {len(plan.diffs)} ruta(s) afectada(s)")
-        label.setObjectName("dialogTitle")
-        layout.addWidget(label)
+        layout.setContentsMargins(12, 10, 12, 10)
+        self.toggle = QPushButton(f"▾ Cambios propuestos · {len(plan.diffs)} rutas")
+        self.toggle.setObjectName("diffToggle")
+        self.toggle.setCheckable(True)
+        self.toggle.setChecked(True)
+        layout.addWidget(self.toggle)
+        self.body = QWidget()
+        layout.addWidget(self.body)
+        layout = QVBoxLayout(self.body)
+        layout.setContentsMargins(0, 4, 0, 0)
+        self.toggle.toggled.connect(self._toggle_body)
         if plan.deleted_files:
             warning = QLabel(f"Se eliminarán {len(plan.deleted_files)} archivos. La copia anterior se conservará en Versiones. Revisa sus rutas y contenido antes de confirmar.")
             warning.setWordWrap(True)
             layout.addWidget(warning)
+        controls = QHBoxLayout()
+        self.file_selector = QComboBox()
+        self.file_selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.file_selector.setMinimumContentsLength(25)
+        self.file_selector.addItem(f"Todos los archivos ({len(plan.diffs)})", None)
+        for path in diffs:
+            self.file_selector.addItem(str(path), path)
+        controls.addWidget(self.file_selector, 1)
+        self.wrap_check = QCheckBox("Ajustar líneas")
+        self.wrap_check.setChecked(True)
+        controls.addWidget(self.wrap_check)
+        layout.addLayout(controls)
         self.diff = QPlainTextEdit()
+        self.diff.setObjectName("diffPreview")
         self.diff.setReadOnly(True)
-        self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.diff.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.diff.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        sections = [f"### {path}\n{content or '(sin diferencias de texto)'}"
-                    for path, content in plan.diffs.items()]
-        self.diff.setPlainText("\n\n".join(sections))
-        layout.addWidget(QLabel("Revisa el contexto del diff; la app no ejecuta ni compila el proyecto."))
+        self.diff.setFixedHeight(370)
+        self.highlighter = DiffHighlighter(self.diff.document())
+        def show_diff():
+            selected = self.file_selector.currentData()
+            sections = [f"### {path}\n{content or '(sin diferencias de texto)'}"
+                        for path, content in diffs.items() if selected is None or path == selected]
+            self.diff.setPlainText("\n\n".join(sections))
+            self.diff.moveCursor(QTextCursor.MoveOperation.Start)
+            self.diff.horizontalScrollBar().setValue(0)
+            self.diff.verticalScrollBar().setValue(0)
+        self.file_selector.currentIndexChanged.connect(show_diff)
+        self.wrap_check.toggled.connect(lambda checked: self.diff.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.WidgetWidth if checked else QPlainTextEdit.LineWrapMode.NoWrap))
+        show_diff()
+        hint = QLabel("Revisa el diff antes de aplicar. Python comprobará los hashes y guardará respaldos.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         layout.addWidget(self.diff, 1)
-        buttons = QDialogButtonBox()
-        buttons.addButton("Aplicar cambios", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.buttons = QDialogButtonBox()
+        self.apply_button = self.buttons.addButton("Aplicar cambios", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.cancel_button = self.buttons.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
+        self.buttons.accepted.connect(self.accepted)
+        self.buttons.rejected.connect(self.rejected)
+        layout.addWidget(self.buttons)
+
+    def _toggle_body(self, expanded):
+        self.body.setVisible(expanded)
+        label = self.toggle.text().lstrip("▾▸ ")
+        self.toggle.setText(("▾ " if expanded else "▸ ") + label)
+        self._update_size()
+
+    def _update_size(self):
+        self.adjustSize()
+        if self.parentWidget():
+            self.parentWidget().adjustSize()
+            self.parentWidget().updateGeometry()
+
+    def finish(self, status: str, *, collapse=True):
+        self.buttons.setEnabled(False)
+        self.buttons.hide()
+        self.toggle.setText("▾ " + status)
+        if collapse:
+            self.toggle.setChecked(False)
+        self._update_size()
 
 
 class ProjectTaskWorker(QThread):
@@ -510,7 +607,8 @@ class ProjectTaskWorker(QThread):
 
 
 class ApplyChangesWorker(QThread):
-    completed = Signal(dict)
+    # QVariantMap drops pathlib.Path keys. Send only public, string paths across Qt.
+    completed = Signal(list)
     failed = Signal(str)
     progress = Signal(str)
 
@@ -529,7 +627,7 @@ class ApplyChangesWorker(QThread):
                 except Exception as exc:
                     self.ledger.verification_error = str(exc)
                     self.ledger.pause("Los cambios se aplicaron, pero su verificación falló: " + str(exc))
-            self.completed.emit(applied)
+            self.completed.emit([str(path) for path in applied])
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -557,6 +655,7 @@ class ChatWindow(QMainWindow):
         self.unit_worker = None
         self._ledger_running = False
         self._processing = False
+        self._pending_change = None
         self.cancelled = False
         self.change_worker = None
         self.conversation: list[dict[str, str]] = []
@@ -786,7 +885,10 @@ class ChatWindow(QMainWindow):
         for index in range(self.message_layout.count()):
             row = self.message_layout.itemAt(index).widget()
             if isinstance(row, MessageRow):
-                messages.append({"role": row.message.role, "content": row.message.text})
+                item = {"role": row.message.role, "content": row.message.text}
+                if row.message.version_id:
+                    item["version_id"] = row.message.version_id
+                messages.append(item)
         self.chat["messages"] = messages
         self.chat["draft"] = self.composer.toPlainText()
         if messages or self.chat["draft"]:
@@ -833,7 +935,14 @@ class ChatWindow(QMainWindow):
             self.project_granted = self.files.working_root.is_relative_to(self.workspace.projects_dir)
             self.conversation = list(chat.get("messages", []))
             for message in self.conversation:
-                self._add_message(message["role"], message["content"])
+                widget = self._add_message(message["role"], message["content"])
+                version_id = message.get("version_id")
+                entry = next((entry for entry in self.history.entries if entry["id"] == version_id), None)
+                if entry:
+                    widget.version_id = version_id
+                    button = QPushButton("Ver cambios guardados", widget)
+                    button.clicked.connect(lambda _checked=False, w=widget, e=entry, b=button: self._show_saved_changes(w, e, b))
+                    widget.layout().addWidget(button)
             self.composer.setPlainText(chat.get("draft", ""))
             self.chat_title.setText(chat.get("title", "Conversación"))
             self._show_working_folder()
@@ -933,7 +1042,7 @@ class ChatWindow(QMainWindow):
         unit = self.active_task.current() if self.active_task else None
         if not unit:
             self._ledger_running = False
-            self._add_message("assistant", "**Tarea por bloques terminada**\n\nLos bloques aplicados están verificados en Task.md y conservan sus versiones.\n\n" + str(self.active_task.md_path if self.active_task else ""))
+            self._add_message("assistant", "**Cola de cambios completada**\n\nLos bloques aplicados conservan sus versiones y verificaciones de archivos en Task.md. Esto no sustituye las pruebas del proyecto.\n\n`" + str(self.active_task.md_path if self.active_task else "") + "`")
             self._save_chat()
             self._set_processing(False)
             self._release_task_access()
@@ -967,7 +1076,7 @@ class ChatWindow(QMainWindow):
     def _unit_finished(self, worker):
         if self.unit_worker is worker:
             self.unit_worker = None
-        if not self._ledger_running and not (self.change_worker and self.change_worker.isRunning()):
+        if not self._pending_change and not self._ledger_running and self.change_worker is None:
             self._set_processing(False)
             self._release_task_access()
 
@@ -1038,6 +1147,9 @@ class ChatWindow(QMainWindow):
             self._release_task_access()
 
     def _send_or_stop(self):
+        if self._pending_change:
+            self._resolve_change_preview(False)
+            return
         if self._busy():
             self.cancelled = True
             self.client.cancel()
@@ -1479,7 +1591,7 @@ class ChatWindow(QMainWindow):
                     content = content[-budget:]
                 selected.append({"role": item["role"], "content": content})
                 break
-            selected.append(item)
+            selected.append({"role": item["role"], "content": content})
             budget -= len(content)
         return list(reversed(selected))
 
@@ -1523,7 +1635,7 @@ class ChatWindow(QMainWindow):
             self._ledger_running = True
             self._start_next_unit()
             return
-        used = int(result.get("_context_chars", 0)) // 2
+        used = result.get("_context_tokens_used") or int(result.get("_context_chars", 0)) // 2
         self.context_label.setText(f"Contexto ≈ {used:,} / {self.context_tokens:,}")
         response = result.get("message", "")
         if not isinstance(response, str):
@@ -1550,42 +1662,104 @@ class ChatWindow(QMainWindow):
                 self._set_final(f"No apliqué la propuesta porque no pasó la validación:\n\n{exc}")
                 self._remember(response or "Propuesta rechazada por validación.")
                 return
-            self._set_final(f"{response or 'Preparé una propuesta de cambios.'}\n\nSe abrirá la vista previa para revisar el diff.")
+            self._set_final(response or "Preparé una propuesta de cambios.")
             roots = list(plan.after) if not plan.directory_operation else [Path(plan.directory_operation["path"]), Path(plan.directory_operation.get("destination", plan.directory_operation["path"]))]
             external = any(not path.is_relative_to(self.files.working_root) for path in roots)
             review = bool(plan.deleted_files or plan.bulk or result.get("_context_truncated") or result.get("_ledger_unit")) or needs_approval(self.access_mode, external=external, directory=bool(plan.directory_operation))
-            self._task_progress("Esperando confirmación del diff…" if review else "Propuesta validada. Preparando respaldo…")
-            approved = not review or DiffPreviewDialog(plan, self).exec() == QDialog.DialogCode.Accepted
-            if approved:
-                ledger = self.active_task if result.get("_ledger_unit") else None
-                if ledger:
-                    try:
-                        ledger.applying()
-                    except Exception as exc:
-                        self._unit_failed("No se pudo guardar el punto de control: " + str(exc))
-                        return
-                self._set_final("Guardando versión previa y aplicando cambios…")
-                self.change_worker = ApplyChangesWorker(self.files, plan, self.history, self, ledger=ledger)
-                self.change_worker.completed.connect(self._changes_applied)
-                self.change_worker.progress.connect(self._task_progress)
-                self.change_worker.failed.connect(self._changes_failed)
-                self.change_worker.finished.connect(self._changes_finished)
-                self.change_worker.start()
-                self._set_processing(True)
+            ledger = self.active_task if result.get("_ledger_unit") else None
+            if review:
+                self._show_change_preview(plan, ledger)
             else:
-                if result.get("_ledger_unit"):
-                    self.active_task.pause("El usuario canceló la vista previa del bloque actual.")
-                    self._ledger_running = False
-                    self._set_processing(False)
-                    self._release_task_access()
-                self._set_final("La propuesta se canceló; no se modificaron archivos.")
-                self._remember("La propuesta se canceló.")
+                self._apply_proposal(plan, ledger)
         else:
             self._set_final(response or "No recibí una respuesta.")
             self._remember(response or "Respuesta vacía.")
 
+    def _show_change_preview(self, plan, ledger):
+        panel = DiffPreviewPanel(plan, self.current_message)
+        self.current_message.preview = panel
+        self.current_message.layout().addWidget(panel)
+        self._pending_change = (plan, ledger, panel)
+        panel.accepted.connect(lambda: self._resolve_change_preview(True, panel))
+        panel.rejected.connect(lambda: self._resolve_change_preview(False, panel))
+        self._set_processing(True)
+        self._task_progress("Esperando tu revisión de los cambios en el chat…")
+        panel._update_size()
+        self._scroll_to_bottom()
+
+    def _resolve_change_preview(self, approved, source=None):
+        pending = self._pending_change
+        if not pending or (source is not None and pending[2] is not source):
+            return
+        plan, ledger, panel = pending
+        self._pending_change = None  # Consume once; repeated clicks cannot apply twice.
+        panel.finish("Aplicando cambios…" if approved else "Propuesta cancelada")
+        if approved:
+            self._apply_proposal(plan, ledger)
+        else:
+            if ledger:
+                ledger.pause("El usuario canceló la vista previa del bloque actual.")
+            self._ledger_running = False
+            self._set_final("La propuesta se canceló; no se modificaron archivos.")
+            self._remember("La propuesta se canceló.")
+            self._set_processing(False)
+            self._release_task_access()
+
+    def _apply_proposal(self, plan, ledger):
+        if ledger:
+            try:
+                ledger.applying()
+            except Exception as exc:
+                self._unit_failed("No se pudo guardar el punto de control: " + str(exc))
+                self._set_processing(False)
+                self._release_task_access()
+                return
+        if self.current_message and not self.current_message.preview:
+            panel = DiffPreviewPanel(plan, self.current_message)
+            self.current_message.preview = panel
+            self.current_message.layout().addWidget(panel)
+            panel.finish("Propuesta validada", collapse=True)
+        self._set_final("Guardando versión previa y aplicando cambios…")
+        self.change_worker = ApplyChangesWorker(self.files, plan, self.history, self, ledger=ledger)
+        self.change_worker.completed.connect(self._changes_applied)
+        self.change_worker.progress.connect(self._task_progress)
+        self.change_worker.failed.connect(self._changes_failed)
+        self.change_worker.finished.connect(self._changes_finished)
+        self.change_worker.start()
+        self._set_processing(True)
+
+    def _show_saved_changes(self, message, entry, button):
+        try:
+            if "directory" in entry:
+                text = str({key: value for key, value in entry["directory"].items() if key != "fingerprint"})
+                diffs = {Path(entry["directory"]["path"]): text}
+            else:
+                if any(value.get("sha256") and not value.get("backup") for value in entry["after"]):
+                    raise FileAccessError("Esta versión antigua no incluye una copia posterior para comparar.")
+                before = {Path(value["path"]): self.history._backup_bytes(value) for value in entry["before"]}
+                after = {Path(value["path"]): self.history._backup_bytes(value) for value in entry["after"]}
+                diffs = self.files._make_diffs(before, after)
+            plan = PreparedChanges({}, {}, {}, diffs, entry["label"])
+            panel = DiffPreviewPanel(plan, message)
+            message.preview = panel
+            message.layout().addWidget(panel)
+            panel.finish(f"Versión guardada · {entry['state']}", collapse=False)
+            button.hide()
+            panel._update_size()
+        except (OSError, RuntimeError, FileAccessError) as exc:
+            button.setText("No se pudo abrir esta versión: " + str(exc))
+
     def _changes_applied(self, applied):
+        if not isinstance(applied, list) or not applied:
+            self._ledger_running = False
+            self._set_final("**Resultado pendiente de comprobación**\n\nNo recibí la lista de rutas aplicadas. Revisa Versiones antes de repetir la operación.")
+            self._remember("Resultado pendiente de comprobación.")
+            return
         names = "\n".join("- " + chr(96) + str(path) + chr(96) for path in applied)
+        if self.current_message:
+            self.current_message.version_id = self.history.entries[-1]["id"]
+            if self.current_message.preview:
+                self.current_message.preview.finish(f"Cambios aplicados · {len(applied)} rutas")
         self._set_final(f"**Cambios aplicados**\n\n- {len(applied)} rutas afectadas.\n- Versión anterior y nueva guardadas.\n- 0 errores.\n\n{names}\n\nPuedes revisar Versiones o Deshacer.")
         self._remember("Cambios aplicados.")
         if self._ledger_running and self.active_task and self.active_task.verification_error:
@@ -1594,6 +1768,8 @@ class ChatWindow(QMainWindow):
             self._remember("Verificación pendiente.")
 
     def _changes_failed(self, error):
+        if self.current_message and self.current_message.preview:
+            self.current_message.preview.finish("Cambios no completados")
         if self._ledger_running and self.active_task:
             self.active_task.pause(error)
             self._ledger_running = False
@@ -1632,13 +1808,13 @@ class ChatWindow(QMainWindow):
 
     def _worker_finished(self):
         task_active = self._ledger_running or (self.unit_worker and self.unit_worker.isRunning())
-        if not task_active and not (self.change_worker and self.change_worker.isRunning()):
+        if not self._pending_change and not task_active and self.change_worker is None:
             self._set_processing(False)
         self.composer.setFocus()
         self._stream_buffer = ""
         self.worker = None
         self._refresh_undo()
-        if not task_active and not (self.change_worker and self.change_worker.isRunning()):
+        if not self._pending_change and not task_active and self.change_worker is None:
             self._release_task_access()
 
     def _release_task_access(self):
@@ -1706,6 +1882,8 @@ class ChatWindow(QMainWindow):
         if self.change_worker and self.change_worker.isRunning():
             event.ignore()
             return
+        if self._pending_change:
+            self._resolve_change_preview(False)
         active = self._busy()
         if active:
             QMessageBox.information(

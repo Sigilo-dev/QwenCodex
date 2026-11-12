@@ -68,15 +68,16 @@ def test_ui_runs_two_checkpointed_blocks_and_resumes_after_undo(tmp_path, monkey
                 {"operation": "replace_all", "path": str(store.projects_dir), "old_text": "Two", "new_text": "NewTwo", "whole_word": True},
             ]}
 
-    class Review:
-        count = 0
-        def __init__(self, *args):
-            Review.count += 1
-
-        def exec(self):
-            return ui.QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(ui, "DiffPreviewDialog", Review)
+    from PySide6.QtCore import QTimer
+    reviews = []
+    original_preview = ui.ChatWindow._show_change_preview
+    def approve_inline(self, plan, ledger):
+        original_preview(self, plan, ledger)
+        assert self.current_message.preview.parentWidget() is self.current_message
+        assert not self.current_message.preview.isWindow()
+        reviews.append(plan)
+        QTimer.singleShot(0, self.current_message.preview.apply_button.click)
+    monkeypatch.setattr(ui.ChatWindow, "_show_change_preview", approve_inline)
     window = ui.ChatWindow()
     window.client = Client()
     window.composer.setPlainText("Renombra One por NewOne y Two por NewTwo y todas sus referencias.")
@@ -92,13 +93,16 @@ def test_ui_runs_two_checkpointed_blocks_and_resumes_after_undo(tmp_path, monkey
     assert window.active_task.state["status"] == "completed"
     assert all(unit["status"] == "verified" for unit in window.active_task.state["units"])
     assert "NewOne" in path.read_text() and "NewTwo" in path.read_text()
-    assert Review.count == 2
+    assert len(reviews) == 2
+    applied_messages = [item["content"] for item in window.chat["messages"] if "**Cambios aplicados**" in item["content"]]
+    assert len(applied_messages) == 2
+    assert all("1 rutas afectadas" in text and str(path) in text for text in applied_messages)
     window.undo_last()
     assert window.active_task.state["status"] == "paused"
     window._resume_task()
     finish()
     assert window.active_task.state["status"] == "completed"
-    assert Review.count == 3
+    assert len(reviews) == 3
     window.close()
     app.processEvents()
 

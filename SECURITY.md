@@ -25,6 +25,8 @@ No se incorporó ninguno de esos frameworks ni se ejecutó código descargado de
 - Los renombrados masivos se calculan localmente con límites de ámbito y vista previa obligatoria. Las eliminaciones solo usan archivos nombrados y leídos en la tarea; Python conserva el hash original y exige confirmación y respaldo.
 - El trabajo por bloques usa una cola cerrada, mensajes nuevos por fragmento y checkpoints locales. El modelo no marca pasos como aplicados: se verifican hashes, coincidencias y la versión persistida. Los cambios externos bloquean la reanudación. Task.md es dato no confiable y no es fuente de permisos.
 - Instructions.md se edita manualmente fuera de las herramientas del modelo; el motor lo protege. Sus instrucciones no amplían la lista de operaciones ni eliminan las comprobaciones de Python.
+- La confirmación del diff se hace en la respuesta del chat. Al esperar se conserva el permiso temporal de esa tarea, se bloquean otras operaciones y no hay escrituras. Cancelar invalida la propuesta; un clic duplicado o una señal de una tarjeta anterior no puede aplicar otro lote. El motor vuelve a verificar hashes al confirmar, incluso si la espera fue larga.
+- Los avisos de revisión deben citar un archivo del fragmento y texto que Python encuentra literalmente allí. Esto comprueba la fuente de la cita, no la validez semántica de la advertencia. Los avisos sin evidencia se contabilizan en Task.md y no se presentan como hechos.
 - Se exige el fin completo del stream y se rechaza done_reason=length, aunque un fragmento parezca JSON válido. Hay un único reintento compacto; los diagnósticos no guardan contenido crudo ni razonamiento.
 
 ## Límites reales

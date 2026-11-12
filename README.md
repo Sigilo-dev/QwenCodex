@@ -4,7 +4,7 @@ Editor local para Windows, PySide6 y Ollama. Modelo fijo `qwen3.5:9b`, sin voz, 
 
 ## Instalar la aplicación
 
-Ejecuta `QwenLocal-Setup-0.2.3.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
+Ejecuta `QwenLocal-Setup-0.2.4.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
 
 El segundo paso puede copiar **OllamaRuntime** y **models** desde una copia local existente, por ejemplo `E:\QwenCodex`. La copia es opcional y ocupa aproximadamente 9 GB en este equipo. No se descargan modelos durante el asistente ni se copian chats o repositorios del origen. Con ese motor junto a la app, Qwen Local inicia Ollama automáticamente en localhost cuando hace falta.
 
@@ -65,6 +65,8 @@ Una operación de carpeta se propone sola, hasta 2 GB. Conserva binarios y carpe
 
 Antes de escribir se valida el contenido actual, se guardan las versiones anterior y posterior y se persiste un diario. Se revalida después del respaldo. Si falla el lote se intenta revertirlo y se conservan los respaldos. **Versiones** muestra todos los cambios retenidos y sus diffs; **Deshacer** revierte la última operación aplicada, también tras reiniciar. Puedes deshacer varias operaciones consecutivas. Si un archivo cambió después, la app rechaza la reversión para conservarlo.
 
+La propuesta aparece dentro de la respuesta del chat, con añadidos en verde, eliminaciones en rojo, selector de archivo y ajuste de líneas. **Aplicar cambios** y **Cancelar** están en esa misma tarjeta; no se abre un diálogo aparte. No se escribe mientras espera tu decisión. Una vez aplicada, la tarjeta se puede desplegar y el chat conserva un enlace a la versión para volver a mostrar el diff después de reiniciar. El resumen recibe las rutas reales del hilo de trabajo; no declara éxito si esa lista falta.
+
 Si el proceso se interrumpió durante una transacción, no se permiten nuevas escrituras hasta usar **Versiones → Recuperar interrupción**. La recuperación comprueba que cada archivo corresponda al estado anterior o al propuesto; un cambio ajeno requiere revisión manual del respaldo.
 
 ## Trabajo por bloques con Markdown
@@ -74,7 +76,7 @@ Los renombrados y reemplazos usan este modo por defecto; se puede desactivar en 
 1. Python inventaría las funciones reconocidas y las coincidencias léxicas del proyecto y escribe `Task.md` en la carpeta privada del chat.
 2. Qwen prepara las parejas de nombres y operaciones. Python fija su ámbito a las rutas autorizadas.
 3. Para cada pareja, se buscan todos los usos de texto y se reparten sus líneas con contexto en bloques pequeños. Cada consulta de revisión lleva mensajes nuevos: instrucciones, extracto compacto de `Task.md` y el bloque actual. No incluye el historial completo del chat ni de los bloques anteriores.
-4. Se guardan resúmenes públicos e incertidumbres en el Markdown. Python calcula el diff completo de esa pareja y pide confirmación.
+4. Se guardan resúmenes públicos e incertidumbres en el Markdown. Cada aviso debe citar una ruta y texto presente en los fragmentos; los avisos sin evidencia verificable se descartan como afirmaciones y se registra la incidencia. La presencia de la cita no demuestra que el riesgo semántico sea correcto. Python calcula el diff completo de esa pareja y pide confirmación dentro del chat.
 5. Se aplica con respaldo, se comprueban hashes y coincidencias antiguas restantes, y solo entonces se marca el bloque como verificado y se pasa al siguiente.
 
 El botón **Plan por bloques y Task.md** permite leer el registro, abrir el Markdown o reanudar una cola pausada. Después de reiniciar, abre el mismo chat y reanuda desde ese botón. Se comparan los archivos con el diario de versiones para evitar repetir un bloque ya aplicado. Si los archivos cambian fuera de la tarea, se detiene la reanudación; si usas Deshacer sobre un bloque activo, vuelve a quedar pendiente. Los bloques anteriores se conservan si detienes o cancelas el actual.

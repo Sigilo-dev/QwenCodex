@@ -48,3 +48,14 @@ QMenu::item:selected { background: #414141; }
 QScrollBar:vertical { background: transparent; width: 7px; margin: 2px; }
 QScrollBar::handle:vertical { background: #444; border-radius: 3px; min-height: 28px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 8px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #555; border-radius: 3px; min-width: 28px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+QComboBox { background: #292929; border: 1px solid #414141; border-radius: 6px; padding: 7px; }
+QComboBox QAbstractItemView { background: #292929; color: #ededed; selection-background-color: #414141; }
+#changePreview { background: #202020; border: 1px solid #383838; border-radius: 10px; }
+#changePreview QWidget { background: transparent; }
+#diffToggle { background: transparent; border: 0; text-align: left; padding: 3px 0; font-weight: 500; }
+#diffPreview { border: 0; border-radius: 4px; padding: 8px; }
