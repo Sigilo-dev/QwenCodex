@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QTextBrowser,
     QListWidget, QListWidgetItem, QComboBox, QCheckBox,
     QToolButton, QVBoxLayout, QWidget,
+    QSizeGrip,
 )
 
 from ChangeHistory import ChangeHistory
@@ -160,8 +161,79 @@ def line_icon(name: str, color="#c7c7c7") -> QIcon:
     elif name == "close":
         painter.drawLine(6, 6, 18, 18)
         painter.drawLine(18, 6, 6, 18)
+    elif name == "minimize":
+        painter.drawLine(5, 17, 19, 17)
+    elif name == "maximize":
+        painter.drawRoundedRect(QRectF(5, 5, 14, 14), 1, 1)
+    elif name == "restore":
+        painter.drawRect(QRectF(8, 5, 11, 11))
+        painter.drawLine(5, 8, 5, 19)
+        painter.drawLine(5, 19, 16, 19)
+        painter.drawLine(5, 8, 8, 8)
+    elif name == "security":
+        path = QPainterPath(QPointF(12, 3.5))
+        path.lineTo(19, 6.5)
+        path.lineTo(18, 14)
+        path.quadTo(16, 18, 12, 20.5)
+        path.quadTo(8, 18, 6, 14)
+        path.lineTo(5, 6.5)
+        path.closeSubpath()
+        painter.drawPath(path)
+    elif name == "shield":
+        path = QPainterPath(QPointF(12, 3.5))
+        path.lineTo(19, 6.5)
+        path.lineTo(18, 14)
+        path.quadTo(16, 18, 12, 20.5)
+        path.quadTo(8, 18, 6, 14)
+        path.lineTo(5, 6.5)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(8.5, 11.5, 11, 14)
+        painter.drawLine(11, 14, 15.5, 9.5)
+    elif name == "approval":
+        painter.drawEllipse(QRectF(4, 4, 16, 16))
+        painter.drawLine(8, 12, 11, 15)
+        painter.drawLine(11, 15, 16, 9)
+    elif name == "check":
+        painter.drawLine(5, 12, 10, 17)
+        painter.drawLine(10, 17, 19, 7)
     painter.end()
     return QIcon(pixmap)
+
+
+class AppBar(QFrame):
+    """Drag area for the custom frameless Windows title bar."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._window = window
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            handle = self._window.windowHandle()
+            if handle:
+                handle.startSystemMove()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._window._toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class AccessPopover(QFrame):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#424242"), 1))
+        painter.setBrush(QColor("#252525"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+        painter.end()
 
 
 class MarkdownBrowser(QTextBrowser):
@@ -698,6 +770,7 @@ class ApplyChangesWorker(QThread):
 class ChatWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setWindowTitle("Qwen Codex")
         self.setWindowIcon(QIcon(str(self._icon_path())))
         self.resize(1180, 820)
@@ -770,14 +843,14 @@ class ChatWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        app_bar = QFrame()
+        app_bar = AppBar(self)
         app_bar.setObjectName("appBar")
         app_bar_layout = QHBoxLayout(app_bar)
         app_bar_layout.setContentsMargins(12, 2, 12, 2)
         app_bar_layout.setSpacing(4)
         self.back_button = self._icon_button("back", "Back", lambda: self._navigate_chat(-1))
         self.forward_button = self._icon_button("forward", "Forward", lambda: self._navigate_chat(1))
-        self.sidebar_button = self._icon_button("sidebar", "Toggle sidebar", self._toggle_sidebar)
+        self.sidebar_button = self._icon_button("sidebar", "Toggle sidebar", lambda: self._toggle_sidebar())
         app_bar_layout.addWidget(self.back_button)
         app_bar_layout.addWidget(self.forward_button)
         app_bar_layout.addWidget(self.sidebar_button)
@@ -786,7 +859,17 @@ class ChatWindow(QMainWindow):
         self.menu_bar.setSpacing(2)
         app_bar_layout.addLayout(self.menu_bar)
         app_bar_layout.addStretch(1)
+        self.minimize_button = self._icon_button("minimize", "Minimize", lambda: self.showMinimized())
+        self.maximize_button = self._icon_button("maximize", "Maximize", self._toggle_maximized)
+        self.close_window_button = self._icon_button("close", "Close window", self.close)
+        self.close_window_button.setObjectName("windowCloseButton")
+        app_bar_layout.addWidget(self.minimize_button)
+        app_bar_layout.addWidget(self.maximize_button)
+        app_bar_layout.addWidget(self.close_window_button)
         outer.addWidget(app_bar)
+        self.resize_grip = QSizeGrip(root)
+        self.resize_grip.setObjectName("resizeGrip")
+        self.resize_grip.setFixedSize(16, 16)
 
         shell = QHBoxLayout()
         shell.setContentsMargins(0, 0, 0, 0)
@@ -795,6 +878,7 @@ class ChatWindow(QMainWindow):
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(252)
+        self.sidebar_visible = True
         nav = QVBoxLayout(self.sidebar)
         nav.setContentsMargins(14, 12, 14, 14)
         nav.setSpacing(7)
@@ -835,6 +919,8 @@ class ChatWindow(QMainWindow):
         head = QHBoxLayout(header)
         head.setContentsMargins(18, 8, 20, 8)
         head.setSpacing(10)
+        self.header_new_chat_button = self._icon_button("new", "New Chat (Ctrl+N)", lambda: self.new_chat())
+        head.addWidget(self.header_new_chat_button)
         titles = QVBoxLayout()
         titles.setSpacing(1)
         self.chat_title = QLabel("New Chat")
@@ -911,13 +997,12 @@ class ChatWindow(QMainWindow):
         toolbar.addWidget(self.attach_button)
         self.access_button = QToolButton()
         self.access_button.setObjectName("accessButton")
-        self.access_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(self.access_button)
-        for label, mode in (("Ask for approval", "ask"), ("Approve safe actions", "auto"), ("Full access", "full")):
-            action = menu.addAction(label)
-            action.triggered.connect(lambda checked=False, value=mode: self._set_access_mode(value))
-        self.access_button.setMenu(menu)
+        self.access_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.access_button.setIcon(line_icon("security", "#d98744"))
+        self.access_button.setIconSize(QSize(16, 16))
+        self.access_button.clicked.connect(self._show_access_menu)
         toolbar.addWidget(self.access_button)
+        self._build_access_menu()
         saved_mode = self.workspace.state.get("settings", {}).get("access_mode", "ask")
         self._set_access_mode(saved_mode if saved_mode in {"ask", "auto", "full"} else "ask")
         toolbar.addStretch()
@@ -942,6 +1027,120 @@ class ChatWindow(QMainWindow):
         main.addWidget(self.footer)
         shell.addWidget(content, 1)
         self._build_menus()
+
+    def _build_access_menu(self):
+        self.access_popover = AccessPopover(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.access_popover.setObjectName("accessPopover")
+        self.access_popover.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.access_popover.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.access_popover.setFixedWidth(410)
+        popover = QVBoxLayout(self.access_popover)
+        popover.setContentsMargins(10, 9, 10, 10)
+        popover.setSpacing(5)
+        heading = QHBoxLayout()
+        self.access_heading = QLabel("How should Qwen Codex actions be approved?")
+        self.access_heading.setObjectName("accessPopoverHeading")
+        heading.addWidget(self.access_heading, 1)
+        learn = QPushButton("Learn more")
+        learn.setObjectName("learnMoreButton")
+        learn.clicked.connect(self._show_access_details)
+        heading.addWidget(learn)
+        popover.addLayout(heading)
+        self.access_options = {}
+        self.access_checks = {}
+        self.access_icons = {}
+        options = (
+            ("ask", "Ask for approval", "Review every file change and confirm repository clones.", "approval"),
+            ("auto", "Approve for me", "Apply safe file edits with backups. Ask before folder moves, clones, or external paths.", "shield"),
+            ("full", "Full access", "No per-change prompts inside folders you authorize for this task. Path checks and backups stay active.", "security"),
+        )
+        for mode, title, description, icon_name in options:
+            option = QPushButton()
+            option.setObjectName("accessOption")
+            option.setCheckable(True)
+            option.setMinimumHeight(68)
+            option.setProperty("accessMode", mode)
+            row = QHBoxLayout(option)
+            row.setContentsMargins(8, 7, 8, 7)
+            row.setSpacing(10)
+            icon = QLabel()
+            icon.setPixmap(line_icon(icon_name, "#c6c6c6").pixmap(18, 18))
+            icon.setFixedSize(20, 20)
+            row.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+            labels = QVBoxLayout()
+            labels.setSpacing(1)
+            title_label = QLabel(title)
+            title_label.setObjectName("accessOptionTitle")
+            description_label = QLabel(description)
+            description_label.setObjectName("accessOptionDescription")
+            description_label.setWordWrap(True)
+            labels.addWidget(title_label)
+            labels.addWidget(description_label)
+            row.addLayout(labels, 1)
+            check = QLabel()
+            check.setObjectName("accessOptionCheck")
+            check.setPixmap(line_icon("check", "#e88632").pixmap(16, 16))
+            check.setFixedSize(16, 16)
+            row.addWidget(check, 0, Qt.AlignmentFlag.AlignVCenter)
+            for child in (icon, title_label, description_label, check):
+                child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            option.clicked.connect(lambda _checked=False, value=mode: self._choose_access_mode(value))
+            popover.addWidget(option)
+            self.access_options[mode] = option
+            self.access_checks[mode] = check
+            self.access_icons[mode] = (icon, icon_name)
+
+    def _show_access_menu(self):
+        self._refresh_access_menu()
+        self.access_popover.adjustSize()
+        button = self.access_button
+        anchor = button.mapToGlobal(QPointF(0, 0).toPoint())
+        screen = button.screen()
+        bounds = screen.availableGeometry() if screen else self.geometry()
+        x = min(max(bounds.left() + 8, anchor.x()), bounds.right() - self.access_popover.width() - 8)
+        y = anchor.y() - self.access_popover.height() - 8
+        if y < bounds.top() + 8:
+            y = button.mapToGlobal(QPointF(0, button.height() + 8).toPoint()).y()
+        self.access_popover.move(x, y)
+        self.access_popover.show()
+        self.access_popover.raise_()
+
+    def _refresh_access_menu(self):
+        for mode, option in self.access_options.items():
+            option.setChecked(mode == self.access_mode)
+            option.setAccessibleDescription("Selected" if mode == self.access_mode else "")
+            self.access_checks[mode].setVisible(mode == self.access_mode)
+            icon, icon_name = self.access_icons[mode]
+            color = "#e88632" if mode == "full" and mode == self.access_mode else "#c6c6c6"
+            icon.setPixmap(line_icon(icon_name, color).pixmap(18, 18))
+
+    def _choose_access_mode(self, mode):
+        self._set_access_mode(mode)
+        self.access_popover.hide()
+
+    def _show_access_details(self):
+        QMessageBox.information(
+            self,
+            "Access modes",
+            "Qwen Codex never runs model-generated commands or opens a terminal.\n\n"
+            "Ask for approval: preview and confirm every file change.\n\n"
+            "Approve for me: automatically apply safe file edits with backups; ask before folder moves, clones, or external paths.\n\n"
+            "Full access: apply supported operations in folders you explicitly authorize for this task. Path validation, protected locations, hashes, and backups still apply.",
+        )
+
+    def _toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._update_maximize_button()
+
+    def _update_maximize_button(self):
+        if not hasattr(self, "maximize_button"):
+            return
+        maximized = self.isMaximized()
+        self.maximize_button.setIcon(line_icon("restore" if maximized else "maximize"))
+        self.maximize_button.setToolTip("Restore" if maximized else "Maximize")
 
     def _sidebar_action(self, icon, text, tooltip, callback):
         button = QPushButton(text)
@@ -1033,7 +1232,8 @@ class ChatWindow(QMainWindow):
                 set_cursor(cursor)
 
     def _toggle_sidebar(self, checked=None):
-        visible = not self.sidebar.isVisible() if checked is None else bool(checked)
+        visible = not self.sidebar_visible if checked is None else bool(checked)
+        self.sidebar_visible = visible
         self.sidebar.setVisible(visible)
         if hasattr(self, "_toggle_sidebar_action"):
             self._toggle_sidebar_action.setChecked(visible)
@@ -1120,8 +1320,10 @@ class ChatWindow(QMainWindow):
         self.access_mode = mode
         self.workspace.state.setdefault("settings", {})["access_mode"] = mode
         self.workspace.save()
-        self.access_button.setText({"ask": "Ask for approval", "auto": "Approve safe actions", "full": "Full access"}[mode])
+        self.access_button.setText({"ask": "Ask for approval", "auto": "Approve for me", "full": "Full access"}[mode])
         self.access_button.setToolTip({"ask": "Review each diff before applying it.", "auto": "Apply safe project changes with backups; review folder operations, clones, and external paths.", "full": "Apply allowed operations within this task's authorized folders, with backups."}[mode])
+        if hasattr(self, "access_options"):
+            self._refresh_access_menu()
 
     def _refresh_navigation(self):
         self.chats_list.clear()
@@ -1513,7 +1715,19 @@ class ChatWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "resize_grip") and self.centralWidget():
+            root = self.centralWidget()
+            self.resize_grip.move(root.width() - self.resize_grip.width(), root.height() - self.resize_grip.height())
+            self.resize_grip.setVisible(not self.isMaximized())
+            self.resize_grip.raise_()
         QTimer.singleShot(0, self._resize_columns)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._update_maximize_button()
+            if hasattr(self, "resize_grip"):
+                self.resize_grip.setVisible(not self.isMaximized())
 
     def eventFilter(self, watched, event):
         if hasattr(self, "scroll") and watched is self.scroll.viewport() and event.type() == QEvent.Type.Resize:

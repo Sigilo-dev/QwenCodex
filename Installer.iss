@@ -1,4 +1,4 @@
-#define AppVersion "0.2.6"
+#define AppVersion "0.2.7"
 [Setup]
 AppId={{267C9A29-3A63-4CDA-A422-50EB480691BC}
 AppName=Qwen Codex

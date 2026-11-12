@@ -41,13 +41,24 @@ def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, mon
 
     assert window.windowTitle() == "Qwen Codex"
     assert not window.windowIcon().isNull()
+    assert window.windowFlags() & Qt.WindowType.FramelessWindowHint
     assert not hasattr(window, "projects_list")
     assert window.new_chat_button.text() == "New Chat"
-    assert window.findChild(type(window.chats_list), "") is not None
+    assert window.header_new_chat_button.toolTip() == "New Chat (Ctrl+N)"
     assert window.versions_button.text() == "Versions"
     assert window.tasks_button.text() == "Plan by blocks"
     assert window.settings_button.text() == "Context settings"
     assert not hasattr(window, "undo_button")
+    assert set(window.access_options) == {"ask", "auto", "full"}
+    assert window.access_options["ask"].isChecked()
+    assert window.resize_grip is not None
+
+    window.sidebar_button.click()
+    assert not window.sidebar_visible
+    assert window.sidebar.isHidden()
+    window.sidebar_button.click()
+    assert window.sidebar_visible
+    assert not window.sidebar.isHidden()
 
     window._update_status(False, [])
     assert window.status_label.objectName() == "statusOffline"

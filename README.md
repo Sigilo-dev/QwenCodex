@@ -4,7 +4,7 @@ A small, local Windows desktop app for working with project files through Qwen3.
 
 ## Install
 
-Run `QwenCodex-Setup-0.2.6.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
+Run `QwenCodex-Setup-0.2.7.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
 
 The optional second installer page can copy an existing local `OllamaRuntime` and `models` folder (about 9 GB on this machine). Nothing is downloaded during installation. Alternatively, install Ollama for Windows from [ollama.com/download/windows](https://ollama.com/download/windows), then run once:
 
@@ -48,7 +48,7 @@ The installer preserves `LocalWorkspace` and the optional engine/model during up
 | Mode | Behavior |
 |---|---|
 | Ask for approval | Preview and confirm each file diff and clone. Default for a fresh install. |
-| Approve safe actions | Apply supported file edits with backups; ask before folder operations, clones, or external paths. |
+| Approve for me | Apply safe file edits with backups; ask before folder moves, clones, or external paths. |
 | Full access | Apply supported operations inside folders explicitly authorized for this task, with backups and path checks. |
 
 The chosen mode is stored locally. A path in a prompt or selected folder authorizes that task only; temporary access is revoked when it ends. No mode gives Qwen a terminal or lets it modify chats, backups, Git metadata, models, or the application runtime.
@@ -75,6 +75,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.2.6.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.2.7.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

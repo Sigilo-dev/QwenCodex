@@ -7,6 +7,8 @@ QMainWindow, QWidget {
 QFrame#appBar {
     background: #171717;
     border-bottom: 1px solid #242424;
+    min-height: 38px;
+    max-height: 38px;
 }
 QToolButton#appMenuButton {
     background: transparent;
@@ -16,6 +18,10 @@ QToolButton#appMenuButton {
     padding: 4px 8px;
 }
 QToolButton#appMenuButton:hover { background: #292929; color: #f2f2f2; }
+QToolButton#appMenuButton::menu-indicator { image: none; width: 0; }
+QToolButton#windowCloseButton:hover { background: #c42b1c; border-radius: 7px; }
+QToolButton#windowCloseButton:hover:pressed { background: #9b2117; }
+#resizeGrip { background: transparent; }
 #sidebar { background: #101010; border-right: 1px solid #242424; }
 #sidebar QLabel { background: transparent; color: #898989; font-size: 9.5pt; }
 #sidebar #brand { color: #ededed; font-size: 15pt; font-weight: 600; padding: 3px 5px 10px; }
@@ -96,8 +102,33 @@ QTextBrowser { background: transparent; border: 0; color: #ececec; selection-bac
 #sendButton { background: #eee; border: 0; border-radius: 17px; min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; padding: 0; }
 #sendButton:hover { background: #ccc; }
 #sendButton:disabled { background: #666; }
+#accessPopover {
+    background: #252525;
+    border: 1px solid #424242;
+    border-radius: 14px;
+}
+#accessPopover QLabel { background: transparent; }
+#accessPopoverHeading { color: #a5a5a5; font-size: 9.5pt; padding: 2px 3px 5px; }
+QPushButton#learnMoreButton { background: transparent; border: 0; color: #a5a5a5; text-decoration: underline; padding: 3px 4px; }
+QPushButton#learnMoreButton:hover { color: #ececec; }
+QPushButton#accessOption {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    text-align: left;
+    padding: 0;
+}
+QPushButton#accessOption:hover { background: #303030; }
+QPushButton#accessOption:checked { background: #373737; border-color: #414141; }
+#accessOptionTitle { color: #ececec; font-size: 10pt; }
+#accessOptionDescription { color: #a2a2a2; font-size: 9pt; }
+#accessOptionCheck { color: #e88632; font-size: 13pt; font-weight: 600; }
+QPushButton#accessOption[accessMode="full"]:checked #accessOptionTitle { color: #e88632; }
+QPushButton#accessOption[accessMode="full"]:checked #accessOptionDescription { color: #d4864b; }
 QPlainTextEdit { background: #202020; border: 1px solid #414141; border-radius: 8px; padding: 10px; selection-background-color: #525252; }
-QDialog, QMessageBox { background: #202020; }
+QDialog, QMessageBox { background: #252525; border: 1px solid #3b3b3b; border-radius: 13px; }
+QDialog QLabel, QMessageBox QLabel { color: #ededed; }
+QDialogButtonBox QPushButton, QMessageBox QPushButton { min-width: 78px; }
 QLabel { background: transparent; }
 QLineEdit, QSpinBox { background: #2c2c2c; border: 1px solid #484848; border-radius: 7px; padding: 7px; }
 QMenu { background: #222; border: 1px solid #3a3a3a; border-radius: 8px; padding: 5px; }
