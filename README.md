@@ -4,7 +4,7 @@ Editor local para Windows, PySide6 y Ollama. Modelo fijo `qwen3.5:9b`, sin voz, 
 
 ## Instalar la aplicación
 
-Ejecuta `QwenLocal-Setup-0.2.1.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
+Ejecuta `QwenLocal-Setup-0.2.2.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
 
 El segundo paso puede copiar **OllamaRuntime** y **models** desde una copia local existente, por ejemplo `E:\QwenCodex`. La copia es opcional y ocupa aproximadamente 9 GB en este equipo. No se descargan modelos durante el asistente ni se copian chats o repositorios del origen. Con ese motor junto a la app, Qwen Local inicia Ollama automáticamente en localhost cuando hace falta.
 
@@ -26,6 +26,7 @@ CarpetaDeInstalacion/
   LocalWorkspace/
     Projects/       # destino predeterminado de los repositorios clonados
     Chats/          # conversaciones y borradores JSON
+      <chat-id>/Tasks/<task-id>/Task.md  # inventario y progreso por bloques
     Versions/       # diario y estados anteriores/posteriores de cada cambio
     workspace.json # proyectos registrados, contexto y memoria por proyecto
   OllamaRuntime/   # opcional
@@ -39,6 +40,7 @@ Los chats y versiones no se guardan dentro de un repositorio clonado ni dentro d
 - La barra lateral permite abrir proyectos y retomar chats. Puede ocultarse desde el encabezado.
 - `+` añade rutas de archivos de texto o abre una carpeta. También puedes pegar rutas absolutas de Windows con espacios, preferiblemente entre acentos graves o comillas.
 - El compositor crece al escribir; `Ctrl + Enter` envía. El botón se convierte en **Detener** durante la inferencia o clonación. Una transacción de escritura que ya está aplicándose finaliza o se revierte; no se corta a la mitad.
+- La actividad muestra fases comprobables: inventario, búsqueda, generación, validación, respaldo y aplicación, con tiempo transcurrido. No muestra razonamiento interno del modelo. La descripción que se transmite es un borrador hasta que el JSON completo y sus operaciones pasan la validación.
 - La búsqueda de nombres y contenido se hace localmente. Qwen recibe fragmentos relevantes y turnos recientes, no todo el proyecto. El historial completo permanece en disco. El indicador muestra una estimación del uso de contexto; Configuración permite ajustar tokens y turnos, sin cambiar el modelo.
 - **Memoria del proyecto** permite escribir hasta 1500 caracteres de preferencias compartidas por sus chats. Solo el usuario edita esa memoria. Los archivos leídos no pueden añadir notas persistentes ni conceder permisos.
 - Las rutas de resultados son clicables; el menú contextual abre la ubicación en Explorer. Los bloques de código conservan su contenido y no se convierten en enlaces rotos.
@@ -57,11 +59,40 @@ Una ruta externa al ámbito seleccionado requiere autorización explícita para 
 
 El motor admite reemplazos literales, parches por contexto exacto, creación de archivos de texto, renombrado y movimiento de archivos, creación de carpetas vacías y movimiento/renombrado de subcarpetas. No se sobrescriben destinos existentes ni se mueve la raíz autorizada.
 
+También admite `replace_all` sobre un archivo o carpeta: Python busca las coincidencias y calcula todo el diff sin pedir al modelo un cambio por archivo. Puede limitarse a identificadores completos; sigue siendo un reemplazo textual y puede afectar cadenas/comentarios. Los reemplazos masivos siempre se revisan. La eliminación de archivos de texto nombrados expresamente, incluidos nombres como `LICENSE`, requiere un hash capturado por Python al leer el archivo, confirmación y respaldo. El modelo no calcula ese hash. Borrar y renombrar pueden formar un lote reversible.
+
 Una operación de carpeta se propone sola, hasta 2 GB. Conserva binarios y carpetas vacías, rechaza symlinks/junctions y directorios protegidos o de dependencias (`.git`, `node_modules`, `.venv`, modelos). Los archivos internos se pueden editar en una tarea posterior. La edición de texto mantiene los límites de tipos compatibles y 1 MB por archivo.
 
 Antes de escribir se valida el contenido actual, se guardan las versiones anterior y posterior y se persiste un diario. Se revalida después del respaldo. Si falla el lote se intenta revertirlo y se conservan los respaldos. **Versiones** muestra todos los cambios retenidos y sus diffs; **Deshacer** revierte la última operación aplicada, también tras reiniciar. Puedes deshacer varias operaciones consecutivas. Si un archivo cambió después, la app rechaza la reversión para conservarlo.
 
 Si el proceso se interrumpió durante una transacción, no se permiten nuevas escrituras hasta usar **Versiones → Recuperar interrupción**. La recuperación comprueba que cada archivo corresponda al estado anterior o al propuesto; un cambio ajeno requiere revisión manual del respaldo.
+
+## Trabajo por bloques con Markdown
+
+Los renombrados y reemplazos usan este modo por defecto; se puede desactivar en Configuración de contexto. Es una cola finita con las operaciones solicitadas, sin frameworks de agentes:
+
+1. Python inventaría las funciones reconocidas y las coincidencias léxicas del proyecto y escribe `Task.md` en la carpeta privada del chat.
+2. Qwen prepara las parejas de nombres y operaciones. Python fija su ámbito a las rutas autorizadas.
+3. Para cada pareja, se buscan todos los usos de texto y se reparten sus líneas con contexto en bloques pequeños. Cada consulta de revisión lleva mensajes nuevos: instrucciones, extracto compacto de `Task.md` y el bloque actual. No incluye el historial completo del chat ni de los bloques anteriores.
+4. Se guardan resúmenes públicos e incertidumbres en el Markdown. Python calcula el diff completo de esa pareja y pide confirmación.
+5. Se aplica con respaldo, se comprueban hashes y coincidencias antiguas restantes, y solo entonces se marca el bloque como verificado y se pasa al siguiente.
+
+El botón **Plan por bloques y Task.md** permite leer el registro, abrir el Markdown o reanudar una cola pausada. Después de reiniciar, abre el mismo chat y reanuda desde ese botón. Se comparan los archivos con el diario de versiones para evitar repetir un bloque ya aplicado. Si los archivos cambian fuera de la tarea, se detiene la reanudación; si usas Deshacer sobre un bloque activo, vuelve a quedar pendiente. Los bloques anteriores se conservan si detienes o cancelas el actual.
+
+`task.json` es el registro validado por Python; `Task.md` es su representación legible. Editar una casilla del Markdown no falsifica un cambio aplicado. Las tareas anteriores quedan en sus carpetas; cada chat tiene una tarea activa. Los parches complejos conservan el flujo normal de un único diff: la cola se limita a renombrados literales y operaciones explícitas sobre archivos.
+
+Python usa AST para funciones Python y patrones aproximados en otros lenguajes. El inventario no es un analizador semántico de TypeScript ni garantiza resolver imports, sobrecargas o funciones distintas con el mismo nombre. Esas dudas aparecen en las revisiones y requieren criterio humano. Los límites son 5000 definiciones, 10000 archivos de inventario, 100 ventanas por bloque y 100 archivos por reemplazo masivo; se pide acotar al superar un límite.
+
+## Instrucciones y arnés editables
+
+- `Instructions.md`, junto a `QwenLocal.exe`, contiene las instrucciones del modelo. Se relee al iniciar una tarea o bloque. El botón del plan permite abrirlo. El instalador conserva las personalizaciones de ese archivo en actualizaciones; mantén una copia antes de editarlo.
+- `TaskLedger.py` implementa inventario, cola, contextos nuevos, Markdown y reanudación.
+- `FileOperations.py` valida rutas, tipos, coincidencias y cambios; `ChangeHistory.py` guarda versiones y recupera transacciones.
+- `ChatWindow.py` coordina permisos, confirmaciones y trabajadores; `OllamaClient.py` gestiona streaming y salida estructurada.
+
+Los módulos Python están en el repositorio fuente. Cambiar el Markdown de instrucciones no permite saltarse los controles de Python. El arnés no ejecuta instrucciones tomadas de Task.md o de archivos del proyecto.
+
+Si una respuesta se corta, la app diferencia el límite de salida, un stream interrumpido y un JSON mal formado. Hace como máximo un reintento compacto y nunca aplica un plan parcial. El chat conserva solo metadatos de diagnóstico (motivo de fin, tokens, tamaño y fase), sin guardar la respuesta JSON cruda ni el razonamiento.
 
 ## Clonar desde GitHub
 

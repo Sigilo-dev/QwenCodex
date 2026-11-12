@@ -16,6 +16,12 @@ class OllamaError(RuntimeError):
     pass
 
 
+class OllamaResponseError(OllamaError):
+    def __init__(self, message: str, code: str, metadata: dict):
+        super().__init__(message)
+        self.code, self.metadata = code, metadata
+
+
 class OllamaClient:
     def __init__(self, base_url: str = OLLAMA_URL):
         self.base_url = base_url.rstrip("/")
@@ -47,13 +53,15 @@ class OllamaClient:
         model: str,
         num_ctx: int,
         on_text: Callable[[str], None] | None = None,
+        schema: dict | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ) -> dict:
         self.cancelled.clear()
         body = {
             "model": model,
             "messages": messages,
             "stream": True,
-            "format": "json",
+            "format": schema or "json",
             "think": False,
             "options": {
                 "temperature": 0.15,
@@ -70,6 +78,9 @@ class OllamaClient:
         )
         pieces: list[str] = []
         last_displayed = ""
+        final_event = None
+        received = 0
+        next_update = 0
         try:
             response = self.opener.open(request, timeout=120)
         except urllib.error.HTTPError as exc:
@@ -82,6 +93,8 @@ class OllamaClient:
 
         try:
             self.response = response
+            if on_progress:
+                on_progress("Ollama conectado. Preparando la respuesta…")
             with response:
                 for raw_line in response:
                     if self.cancelled.is_set():
@@ -98,6 +111,10 @@ class OllamaClient:
                     content = message.get("content", "")
                     if content:
                         pieces.append(content)
+                        received += len(content)
+                        if on_progress and received >= next_update:
+                            on_progress(f"Generando propuesta · {received:,} caracteres recibidos")
+                            next_update = received + 512
                         if on_text:
                             partial = self._partial_message("".join(pieces))
                             if partial is not None and partial.startswith(last_displayed):
@@ -106,6 +123,7 @@ class OllamaClient:
                                     on_text(delta)
                                 last_displayed = partial
                     if event.get("done"):
+                        final_event = event
                         break
         except (urllib.error.URLError, OSError) as exc:
             raise OllamaError("La conexión con Ollama se interrumpió durante la respuesta.") from exc
@@ -113,6 +131,15 @@ class OllamaClient:
             self.response = None
 
         raw_text = "".join(pieces).strip()
+        metadata = {key: (final_event or {}).get(key) for key in ("done_reason", "eval_count", "prompt_eval_count")}
+        metadata["response_chars"] = len(raw_text)
+        if final_event is None:
+            raise OllamaResponseError("La conexión terminó antes de completar la propuesta. No se aplicaron cambios.", "incomplete_stream", metadata)
+        if final_event.get("done_reason") == "length":
+            raise OllamaResponseError(
+                f"La respuesta alcanzó el límite de salida ({body['options']['num_predict']} tokens) y quedó incompleta. Reduce el lote o usa un reemplazo masivo. No se aplicaron cambios.",
+                "output_limit", metadata,
+            )
         if not raw_text:
             raise OllamaError("Ollama terminó sin devolver contenido.")
         try:
@@ -122,9 +149,13 @@ class OllamaClient:
             try:
                 result = json.loads(cleaned)
             except ValueError as exc:
-                raise OllamaError("Qwen no devolvió la respuesta JSON esperada.") from exc
+                raise OllamaResponseError(
+                    f"Qwen terminó, pero la propuesta no tiene JSON válido (línea {exc.lineno}, columna {exc.colno}). No se aplicaron cambios.",
+                    "invalid_json", metadata,
+                ) from exc
         if not isinstance(result, dict):
-            raise OllamaError("Qwen devolvió una respuesta JSON con formato incorrecto.")
+            raise OllamaResponseError("Qwen devolvió una lista o un valor en lugar de una propuesta JSON. No se aplicaron cambios.", "invalid_shape", metadata)
+        result["_ollama"] = metadata
         return result
 
     @staticmethod

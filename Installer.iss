@@ -1,4 +1,4 @@
-#define AppVersion "0.2.1"
+#define AppVersion "0.2.2"
 [Setup]
 AppId={{267C9A29-3A63-4CDA-A422-50EB480691BC}
 AppName=Qwen Local
@@ -30,6 +30,7 @@ Name: "desktopicon"; Description: "Crear acceso directo en el escritorio"; Flags
 Source: "dist\QwenLocal\*"; DestDir: "{app}"; Excludes: "LocalWorkspace\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Instructions.md"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "{code:RuntimeSource}\OllamaRuntime\*"; DestDir: "{app}\OllamaRuntime"; Flags: external onlyifdoesntexist recursesubdirs createallsubdirs skipifsourcedoesntexist uninsneveruninstall; Check: CopyRuntime
 Source: "{code:RuntimeSource}\models\*"; DestDir: "{app}\models"; Flags: external onlyifdoesntexist recursesubdirs createallsubdirs skipifsourcedoesntexist uninsneveruninstall; Check: CopyRuntime
 

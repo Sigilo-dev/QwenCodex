@@ -1,4 +1,5 @@
 import os
+import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
@@ -46,5 +47,57 @@ def test_declining_a_task_path_revokes_partial_authorizations(tmp_path, monkeypa
     previous = list(window.files.authorized_roots)
     assert not window._authorize_prompt_paths([str(one), str(two)])
     assert window.files.authorized_roots == previous
+    window.close()
+    app.processEvents()
+
+
+def test_ui_runs_two_checkpointed_blocks_and_resumes_after_undo(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    store = Workspace(tmp_path / "LocalWorkspace")
+    path = store.projects_dir / "module.py"
+    path.write_text("def One():\n    return Two()\n\ndef Two():\n    return True\n")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+
+    class Client:
+        def chat(self, *args, **kwargs):
+            if "summary" in kwargs["schema"]["properties"]:
+                return {"summary": "Usos revisados", "uncertainties": []}
+            return {"kind": "proposal", "message": "Dos renombrados", "changes": [
+                {"operation": "replace_all", "path": str(store.projects_dir), "old_text": "One", "new_text": "NewOne", "whole_word": True},
+                {"operation": "replace_all", "path": str(store.projects_dir), "old_text": "Two", "new_text": "NewTwo", "whole_word": True},
+            ]}
+
+    class Review:
+        count = 0
+        def __init__(self, *args):
+            Review.count += 1
+
+        def exec(self):
+            return ui.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ui, "DiffPreviewDialog", Review)
+    window = ui.ChatWindow()
+    window.client = Client()
+    window.composer.setPlainText("Renombra One por NewOne y Two por NewTwo y todas sus referencias.")
+    window.send_prompt()
+    def finish():
+        deadline = time.monotonic() + 8
+        while window._busy() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        assert not window._busy()
+    finish()
+    assert window.active_task.state["status"] == "completed"
+    assert all(unit["status"] == "verified" for unit in window.active_task.state["units"])
+    assert "NewOne" in path.read_text() and "NewTwo" in path.read_text()
+    assert Review.count == 2
+    window.undo_last()
+    assert window.active_task.state["status"] == "paused"
+    window._resume_task()
+    finish()
+    assert window.active_task.state["status"] == "completed"
+    assert Review.count == 3
     window.close()
     app.processEvents()

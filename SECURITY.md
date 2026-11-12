@@ -22,6 +22,10 @@ No se incorporó ninguno de esos frameworks ni se ejecutó código descargado de
 - Memoria escrita solo por el usuario, separada por proyecto. Historial de chat completo en disco, selección acotada de turnos en cada petición y búsqueda local de fragmentos. El indicador de contexto es una estimación.
 - GitHub se clona con argumentos fijos, HTTPS, configuración aislada, hooks/filtros desactivados y solo el Credential Manager incluido junto al Git seleccionado. No se ejecuta el texto de comandos pegados.
 - Una sola instancia por instalación protege el historial de escrituras concurrentes de la aplicación.
+- Los renombrados masivos se calculan localmente con límites de ámbito y vista previa obligatoria. Las eliminaciones solo usan archivos nombrados y leídos en la tarea; Python conserva el hash original y exige confirmación y respaldo.
+- El trabajo por bloques usa una cola cerrada, mensajes nuevos por fragmento y checkpoints locales. El modelo no marca pasos como aplicados: se verifican hashes, coincidencias y la versión persistida. Los cambios externos bloquean la reanudación. Task.md es dato no confiable y no es fuente de permisos.
+- Instructions.md se edita manualmente fuera de las herramientas del modelo; el motor lo protege. Sus instrucciones no amplían la lista de operaciones ni eliminan las comprobaciones de Python.
+- Se exige el fin completo del stream y se rechaza done_reason=length, aunque un fragmento parezca JSON válido. Hay un único reintento compacto; los diagnósticos no guardan contenido crudo ni razonamiento.
 
 ## Límites reales
 

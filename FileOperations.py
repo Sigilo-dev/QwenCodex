@@ -7,6 +7,7 @@ from typing import Iterable
 SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml"}
 EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime"}
 MAX_FILE_BYTES = 1_000_000
+SUPPORTED_NAMES = {"license", "licence", "notice", "authors", "readme", "changelog", "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
 SENSITIVE_PATTERNS = {
     "email": re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"),
     "phone": re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{6,}\d)(?!\w)"),
@@ -37,6 +38,8 @@ class PreparedChanges:
     diffs: dict[Path, str]
     label: str = "Cambios propuestos"
     directory_operation: dict | None = None
+    deleted_files: tuple[Path, ...] = ()
+    bulk: bool = False
 
 
 def is_link(path: Path) -> bool:
@@ -218,7 +221,7 @@ class FileOperations:
 
     @staticmethod
     def _check_supported(path: Path):
-        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS and path.name.casefold() not in SUPPORTED_NAMES:
             raise FileAccessError(f"Tipo de archivo no permitido: {path.suffix or '(sin extensión)'}")
 
     def _safe_path(self, path: str | Path, for_write=False) -> Path:
@@ -247,14 +250,14 @@ class FileOperations:
         for root in selected:
             safe_root = self.require_authorized(root)
             if safe_root.is_file():
-                if safe_root.suffix.lower() in SUPPORTED_EXTENSIONS:
+                if safe_root.suffix.lower() in SUPPORTED_EXTENSIONS or safe_root.name.casefold() in SUPPORTED_NAMES:
                     yield safe_root
                 continue
             for current, dirs, files in os.walk(safe_root, followlinks=False):
                 dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not is_link(Path(current) / d)]
                 for name in files:
                     path = Path(current) / name
-                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    if path.suffix.lower() not in SUPPORTED_EXTENSIONS and path.name.casefold() not in SUPPORTED_NAMES:
                         continue
                     try:
                         resolved = self._safe_path(path)
@@ -271,7 +274,16 @@ class FileOperations:
             r"\b(?:reemplaza|reemplazar|sustituye|sustituir|replace)\s+"
             r"[\"'“]?([A-Za-z_$][\w$.-]*)[\"'”]?\s+(?:por|con|with)\b", re.I)
         match = pattern.search(prompt)
+        if match:
+            return match.group(1)
+        match = re.search(r"(?i)(?:renombra|renombrar)\s+(?:la\s+funci[oó]n\s+)?[\"'`]?([A-Za-z_$][\w$.-]*)[\"'`]?\s+(?:por|a|como)\s+", prompt)
+        if not match:
+            match = re.search(r"(?i)lo\s+que\s+diga\s+[\"'`]?([A-Za-z_$][\w$.-]*)", prompt)
         return match.group(1) if match else None
+
+    @staticmethod
+    def prompt_names_file(prompt: str, path: Path) -> bool:
+        return bool(re.search(r"(?<![\w.-])" + re.escape(path.name) + r"(?![\w-]|\.[\w-])", prompt, re.I))
 
     @staticmethod
     def _search_terms(prompt: str) -> list[str]:
@@ -322,7 +334,16 @@ class FileOperations:
                 findings.append(f"{index + 1} [{', '.join(labels)}] {line[:400]}")
         return total, "\n".join(findings[:max_lines]), len(findings) > max_lines
 
-    def build_context(self, prompt: str, requested_paths=(), max_chars=24000) -> str:
+    def build_context(self, prompt: str, requested_paths=(), max_chars=24000, on_progress=None, snapshots=None) -> str:
+        def read_local(path):
+            raw = self.read_bytes(path)
+            if snapshots is not None:
+                resolved = self.require_authorized(path)
+                digest = sha256(raw)
+                if resolved in snapshots and snapshots[resolved] != digest:
+                    raise FileAccessError(f"El archivo cambió durante la lectura: {resolved}")
+                snapshots[resolved] = digest
+            return raw
         direct_files, direct_dirs = [], []
         for raw in requested_paths:
             path = self._safe_path(raw)
@@ -341,7 +362,7 @@ class FileOperations:
                 return
             used.add(k)
             try:
-                raw = self.read_bytes(path)
+                raw = read_local(path)
                 content = normalize_newlines(decode_text(raw).text) if excerpt is None else excerpt
             except (OSError, FileAccessError):
                 return
@@ -359,6 +380,7 @@ class FileOperations:
                 else:
                     truncated = True
             header = f"FILE: {path}"
+            header += f"\nSHA256: {sha256(raw)}"
             if partial_file:
                 header += " (relevant excerpts from a larger file)"
             header += "\n[BEGIN FILE DATA]\n"
@@ -381,6 +403,20 @@ class FileOperations:
                 candidate_keys.add(key)
         if not candidates and not direct_files:
             return "No hay archivos locales en el contexto. El usuario puede elegir una carpeta o indicar una ruta."
+        if on_progress:
+            on_progress(f"Inventario local: {len(candidates)} archivos de texto autorizados")
+        # Exact file names in the instruction get metadata even when excerpts are bounded.
+        named = []
+        for path in candidates:
+            if self.prompt_names_file(prompt, path):
+                try:
+                    named.append(f"{path}\nSHA256: {sha256(read_local(path))}")
+                except (OSError, FileAccessError):
+                    continue
+        if named:
+            block = "EXPLICITLY NAMED FILES (verified metadata):\n" + "\n".join(named[:10])
+            results.append(block[:remaining])
+            remaining -= min(remaining, len(block))
 
         literal = self._literal_to_replace(prompt)
         sensitive_mode = any(term in prompt.casefold() for term in (
@@ -389,15 +425,21 @@ class FileOperations:
         ))
         if literal:
             inventory = ["LOCAL MATCH INVENTORY (verified exact literal counts):"]
+            total, affected = 0, 0
             for path in candidates:
                 try:
-                    text = normalize_newlines(decode_text(self.read_bytes(path)).text)
+                    text = normalize_newlines(decode_text(read_local(path)).text)
                 except (OSError, FileAccessError):
                     continue
                 count = text.count(literal)
                 if count:
-                    inventory.append(f"{path}: {count} occurrence(s)\n{self._matching_lines(text, literal)}")
+                    total += count
+                    affected += 1
+                    inventory.append(f"{path}: {count} occurrence(s)")
+                if on_progress and len(inventory) % 25 == 0:
+                    on_progress(f"Búsqueda local: {total} coincidencias en {affected} archivos")
             if len(inventory) > 1:
+                inventory.insert(1, f"Literal {literal!r}: {total} occurrence(s), {affected} file(s). Use replace_all for compact proposals; Python searches the whole authorized scope.")
                 block = "\n".join(inventory)
                 if len(block) > remaining:
                     truncated = True
@@ -408,7 +450,7 @@ class FileOperations:
             omitted_lines = False
             for path in candidates:
                 try:
-                    text = normalize_newlines(decode_text(self.read_bytes(path)).text)
+                    text = normalize_newlines(decode_text(read_local(path)).text)
                 except (OSError, FileAccessError):
                     continue
                 count, snippets, omitted = self._sensitive_inventory(text)
@@ -434,7 +476,7 @@ class FileOperations:
                     truncated = True
                     break
                 try:
-                    text = normalize_newlines(decode_text(self.read_bytes(path)).text)
+                    text = normalize_newlines(decode_text(read_local(path)).text)
                     excerpt = "\n".join(text.splitlines()[:70])[:1800]
                     add(path, excerpt)
                 except (OSError, FileAccessError):
@@ -444,7 +486,7 @@ class FileOperations:
             scored = []
             for path in candidates:
                 try:
-                    text = normalize_newlines(decode_text(self.read_bytes(path)).text)
+                    text = normalize_newlines(decode_text(read_local(path)).text)
                 except (OSError, FileAccessError):
                     continue
                 low = text.casefold()
@@ -483,7 +525,7 @@ class FileOperations:
         if path.parent.is_symlink():
             raise FileAccessError(f"No se escribe dentro de una carpeta que sea enlace simbólico: {path.parent}")
 
-    def prepare_changes(self, changes: list[dict], label="Cambios propuestos") -> PreparedChanges:
+    def prepare_changes(self, changes: list[dict], label="Cambios propuestos", on_progress=None) -> PreparedChanges:
         if not isinstance(changes, list) or not changes:
             raise FileAccessError("La propuesta no contiene cambios.")
         if len(changes) > 100:
@@ -498,12 +540,14 @@ class FileOperations:
                     raise FileAccessError("Mueve o crea una carpeta por propuesta. Edita sus archivos en la siguiente tarea.")
                 return self._prepare_directory(item, label)
         paths, before, virtual = {}, {}, {}
+        deletions, bulk = [], False
         def key(path): return str(path).casefold()
         def register(raw, allow_missing=False):
             path = self._model_path(raw)
             k = key(path)
             paths.setdefault(k, path)
-            if k not in before:
+            path = paths[k]
+            if k not in virtual:
                 if path.exists():
                     safe = self._safe_path(path, for_write=True)
                     if not safe.is_file():
@@ -526,7 +570,44 @@ class FileOperations:
             if not isinstance(item, dict):
                 raise FileAccessError("La propuesta contiene una operación inválida.")
             op = str(item.get("operation", "")).lower().strip()
-            if op in {"replace", "patch"}:
+            if op == "replace_all":
+                scope = self._model_path(item.get("path", ""))
+                if not scope.is_dir() and not scope.is_file():
+                    raise FileAccessError("El reemplazo masivo requiere un archivo o carpeta autorizados existentes.")
+                old, new = item.get("old_text"), item.get("new_text")
+                whole_word = item.get("whole_word", True)
+                if not isinstance(old, str) or not old or not isinstance(new, str) or not isinstance(whole_word, bool):
+                    raise FileAccessError("El reemplazo masivo requiere texto literal y whole_word booleano.")
+                pattern = re.compile((r"(?<![\w$])" if whole_word else "") + re.escape(normalize_newlines(old)) + (r"(?![\w$])" if whole_word else ""))
+                total, affected = 0, 0
+                for path in self.iter_files([scope]):
+                    data = virtual.get(key(path)) if key(path) in virtual else self.read_bytes(path)
+                    if data is None:
+                        continue
+                    doc = decode_text(data)
+                    text = normalize_newlines(doc.text)
+                    replaced, count = pattern.subn(lambda _: new, text)
+                    if count:
+                        k, path = register(str(path))
+                        virtual[k] = encode_text(replaced, doc.encoding, doc.newline)
+                        total += count
+                        affected += 1
+                        if on_progress:
+                            on_progress(f"Calculando diff local: {total} reemplazos en {affected} archivos")
+                    if affected > 100:
+                        raise FileAccessError("El lote afecta más de 100 archivos. Divide la carpeta; no se aplicó ningún cambio.")
+                expected = item.get("expected_count")
+                if not total or (expected is not None and (type(expected) is not int or total != expected)):
+                    raise FileAccessError(f"Reemplazo masivo: se encontraron {total} coincidencias; el lote no coincide con lo esperado.")
+                bulk = True
+            elif op == "delete":
+                k, path = register(item.get("path", ""))
+                expected = item.get("expected_sha256")
+                if not isinstance(expected, str) or before[path] is None or sha256(before[path]) != expected:
+                    raise FileAccessError(f"La eliminación requiere el SHA256 exacto del archivo leído: {path}")
+                virtual[k] = None
+                deletions.append(path)
+            elif op in {"replace", "patch"}:
                 k, path = register(item.get("path", ""))
                 doc = decode_text(virtual[k])
                 text = normalize_newlines(doc.text)
@@ -587,7 +668,10 @@ class FileOperations:
         if not after:
             raise FileAccessError("La propuesta no produciría cambios.")
         before = {path: before[path] for path in after}
-        return PreparedChanges(before, after, hashes, self._make_diffs(before, after), label)
+        if len(after) > 200:
+            raise FileAccessError("Demasiadas rutas afectadas. Divide la tarea; no se aplicaron cambios.")
+        return PreparedChanges(before, after, hashes, self._make_diffs(before, after), label,
+                               deleted_files=tuple(deletions), bulk=bulk)
 
     def _prepare_directory(self, item: dict, label: str) -> PreparedChanges:
         source = self._model_path(item.get("path", ""))
@@ -644,10 +728,14 @@ class FileOperations:
             if temporary and temporary.exists():
                 temporary.unlink(missing_ok=True)
 
-    def apply_changes(self, plan: PreparedChanges, history):
+    def apply_changes(self, plan: PreparedChanges, history, on_progress=None):
+        if on_progress:
+            on_progress("Verificando que los archivos no hayan cambiado desde la vista previa…")
         if history.pending:
             raise FileAccessError("Hay una operación interrumpida. Recupérala desde Versiones antes de continuar.")
         if plan.directory_operation:
+            if on_progress:
+                on_progress("Respaldando y moviendo la carpeta validada…")
             return self._apply_directory(plan, history)
         for path, expected in plan.expected_hashes.items():
             if expected is None:
@@ -661,6 +749,8 @@ class FileOperations:
                 raise FileAccessError(f"No se escribe a través de enlaces simbólicos: {path}")
             if data is not None and not path.parent.is_dir():
                 raise FileAccessError(f"La carpeta de destino ya no existe: {path.parent}")
+        if on_progress:
+            on_progress(f"Guardando versiones anterior y posterior de {len(plan.after)} rutas…")
         entry = history.stage(plan.label, plan.before, plan.after)
         mutated = False
         try:
@@ -670,6 +760,8 @@ class FileOperations:
                 if actual != expected:
                     raise FileAccessError(f"El archivo cambió mientras se respaldaba: {path}")
             mutated = True
+            if on_progress:
+                on_progress("Respaldos guardados. Aplicando el lote validado…")
             for path, data in plan.after.items():
                 if data is not None:
                     self._atomic_write(path, data)

@@ -3,12 +3,14 @@ Set-Location $PSScriptRoot
 $qwenPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 & $qwenPython -m pip install -r BuildRequirements.txt
 if ($LASTEXITCODE -ne 0) { throw 'No se pudo instalar PyInstaller.' }
+& $qwenPython -c 'from ChatWindow import load_instructions; load_instructions()'
+if ($LASTEXITCODE -ne 0) { throw 'Instructions.md no es válido.' }
 $qwenBasePython = & $qwenPython -c 'import sys; print(sys.base_prefix)'
 $qwenOriginalPath = $env:PATH
 try {
     # Never resolve ICU/UCRT from Poppler, libheif or another developer toolchain.
     $env:PATH = "$PSScriptRoot\.venv\Scripts;$qwenBasePython;$qwenBasePython\DLLs;$env:SystemRoot\System32;$env:SystemRoot"
-    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenLocal --add-data 'Styles.qss:.' Main.py
+    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenLocal --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' Main.py
     if ($LASTEXITCODE -ne 0) { throw 'No se pudo empaquetar la app.' }
 } finally {
     $env:PATH = $qwenOriginalPath
