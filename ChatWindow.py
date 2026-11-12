@@ -662,7 +662,10 @@ class ChatWindow(QMainWindow):
             self.composer.clear()
             return
 
-        repo_lines = "\n".join(f"- {repository.url}" for repository in repositories)
+        repo_lines = "\n".join(
+            f"- {repository.url}\n  -> {root / repository.name}"
+            for repository in repositories
+        )
         answer = QMessageBox.question(
             self,
             "Confirmar clonación de GitHub",
