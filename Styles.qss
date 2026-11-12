@@ -4,6 +4,14 @@ QMainWindow, QWidget {
     font-family: "Segoe UI";
     font-size: 10.5pt;
 }
+QToolTip {
+    color: #f1f1f1;
+    background-color: #303030;
+    border: 1px solid #484848;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 9.5pt;
+}
 QFrame#appBar {
     background: #171717;
     border-bottom: 1px solid #242424;
@@ -90,8 +98,8 @@ QPushButton:disabled { color: #656565; border-color: #292929; }
 #newChatButton:hover, #sidebarAction:hover { background: #252525; }
 #newChatButton { color: #e5e5e5; }
 #sidebarAction { color: #a8a8a8; }
-QListWidget { background: transparent; border: 0; outline: 0; font-size: 9.5pt; }
-QListWidget::item { padding: 8px 9px; border-radius: 7px; }
+QListWidget { background: transparent; border: 0; outline: 0; color: #f1f1f1; font-size: 9.5pt; }
+QListWidget::item { color: #f1f1f1; padding: 8px 9px; border-radius: 7px; }
 QListWidget::item:selected { background: #303030; }
 QListWidget::item:hover { background: #242424; }
 #conversationScroll, #composerPanel, #content { background: #171717; }
@@ -113,9 +121,8 @@ QTextBrowser { background: transparent; border: 0; color: #ececec; selection-bac
 #sendButton:hover { background: #ccc; }
 #sendButton:disabled { background: #666; }
 #accessPopover {
-    background: #252525;
-    border: 1px solid #424242;
-    border-radius: 14px;
+    background: transparent;
+    border: 0;
 }
 #accessPopover QLabel { background: transparent; }
 #accessPopoverHeading { color: #a5a5a5; font-size: 9.5pt; padding: 2px 3px 5px; }
@@ -137,6 +144,11 @@ QPushButton#accessOption[accessMode="full"]:checked #accessOptionTitle { color: 
 QPushButton#accessOption[accessMode="full"]:checked #accessOptionDescription { color: #d4864b; }
 QPlainTextEdit { background: #202020; border: 1px solid #414141; border-radius: 8px; padding: 10px; selection-background-color: #525252; }
 QDialog, QMessageBox { background: #252525; border: 1px solid #3b3b3b; border-radius: 13px; }
+QDialog#floatingMemoryDialog { background: transparent; border: 0; }
+QFrame#floatingDialogSurface { background: #252525; border: 1px solid #424242; border-radius: 14px; }
+#floatingDialogTitle { color: #f1f1f1; font-weight: 600; }
+QToolButton#floatingDialogCloseButton { background: transparent; border: 0; border-radius: 7px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px; padding: 0; }
+QToolButton#floatingDialogCloseButton:hover { background: #3b3b3b; }
 QDialog QLabel, QMessageBox QLabel { color: #ededed; }
 QDialogButtonBox QPushButton, QMessageBox QPushButton { min-width: 78px; }
 QLabel { background: transparent; }

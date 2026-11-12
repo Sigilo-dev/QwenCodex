@@ -19,7 +19,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QAbstractScrollArea, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QApplication, QAbstractScrollArea, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QTextBrowser,
     QListWidget, QListWidgetItem, QComboBox, QCheckBox,
@@ -437,6 +437,50 @@ class SettingsDialog(QDialog):
         return MODEL, self.turns_spin.value(), self.context_spin.value(), self.chunks_check.isChecked()
 
 
+class ProjectMemoryDialog(QDialog):
+    def __init__(self, memory: str, parent=None):
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("floatingMemoryDialog")
+        self.setWindowTitle("Project memory")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(620, 400)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        surface = QFrame(self)
+        surface.setObjectName("floatingDialogSurface")
+        outer.addWidget(surface)
+
+        layout = QVBoxLayout(surface)
+        layout.setContentsMargins(16, 12, 16, 14)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        icon = QLabel()
+        icon.setPixmap(line_icon("notebook-text").pixmap(17, 17))
+        header.addWidget(icon)
+        title = QLabel("Project memory")
+        title.setObjectName("floatingDialogTitle")
+        header.addWidget(title, 1)
+        close = QToolButton()
+        close.setObjectName("floatingDialogCloseButton")
+        close.setIcon(line_icon("x"))
+        close.setIconSize(QSize(17, 17))
+        close.setToolTip("Close")
+        close.clicked.connect(self.reject)
+        header.addWidget(close)
+        layout.addLayout(header)
+
+        note = QLabel("Saved notes, up to 1,500 characters. Saving attaches them to this chat. New chats start without these notes.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.editor = QPlainTextEdit(memory)
+        layout.addWidget(self.editor, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class DiffHighlighter(QSyntaxHighlighter):
     def highlightBlock(self, text):
         style = QTextCharFormat()
@@ -748,7 +792,11 @@ class ChatWindow(QMainWindow):
         self._activity_timer.setInterval(1000)
         self._activity_timer.timeout.connect(self._refresh_activity)
         self.composer_column.setFixedWidth(min(920, max(400, self.width() - 308)))
-        self.setStyleSheet(self._load_styles())
+        styles = self._load_styles()
+        self.setStyleSheet(styles)
+        app = QApplication.instance()
+        if app:
+            app.setStyleSheet(styles)
         self._refresh_undo()
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._check_status)
@@ -959,7 +1007,6 @@ class ChatWindow(QMainWindow):
         self.access_popover = AccessPopover(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.access_popover.setObjectName("accessPopover")
         self.access_popover.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.access_popover.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.access_popover.setFixedWidth(410)
         popover = QVBoxLayout(self.access_popover)
         popover.setContentsMargins(10, 9, 10, 10)
@@ -1414,24 +1461,12 @@ class ChatWindow(QMainWindow):
                 self.composer.insertPlainText("\n" + "\n".join(chr(96) + path + chr(96) for path in paths))
 
     def edit_memory(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Project memory")
-        dialog.resize(620, 400)
-        layout = QVBoxLayout(dialog)
-        note = QLabel("Saved notes, up to 1,500 characters. Saving attaches them to this chat. New chats start without these notes.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        editor = QPlainTextEdit(self.workspace.memory(str(self.files.working_root)))
-        layout.addWidget(editor)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+        dialog = ProjectMemoryDialog(self.workspace.memory(str(self.files.working_root)), self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            if len(editor.toPlainText()) > 1500:
+            if len(dialog.editor.toPlainText()) > 1500:
                 QMessageBox.warning(self, "Project memory", "Keep the notes under 1,500 characters. Changes were not saved.")
                 return
-            self.workspace.set_memory(str(self.files.working_root), editor.toPlainText())
+            self.workspace.set_memory(str(self.files.working_root), dialog.editor.toPlainText())
             self.chat["use_memory"] = True
             self._save_chat()
 

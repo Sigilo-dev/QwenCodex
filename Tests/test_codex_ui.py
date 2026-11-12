@@ -53,6 +53,20 @@ def test_interface_icons_are_local_lucide_svgs():
     assert ui.line_icon("../QwenCodex").isNull()
 
 
+def test_tooltips_and_project_memory_use_floating_dark_style():
+    app_instance()
+    dialog = ui.ProjectMemoryDialog("Saved notes")
+    assert dialog.windowFlags() & Qt.WindowType.FramelessWindowHint
+    assert dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert dialog.editor.toPlainText() == "Saved notes"
+    styles = ui.ChatWindow._load_styles()
+    assert "QToolTip {\n    color: #f1f1f1;\n    background-color: #303030;" in styles
+    assert "QDialog#floatingMemoryDialog { background: transparent; border: 0; }" in styles
+    assert "QFrame#floatingDialogSurface { background: #252525; border: 1px solid #424242; border-radius: 14px; }" in styles
+    assert "QListWidget::item { color: #f1f1f1;" in styles
+    dialog.close()
+
+
 def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, monkeypatch):
     app_instance()
     store = Workspace(tmp_path / "LocalWorkspace")
@@ -72,6 +86,7 @@ def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, mon
     assert window.versions_button.text() == "Versions"
     assert window.tasks_button.text() == "Plan by blocks"
     assert window.settings_button.text() == "Context settings"
+    assert "QToolTip {" in QApplication.instance().styleSheet()
     assert not hasattr(window, "undo_button")
     assert set(window.access_options) == {"ask", "auto", "full"}
     assert window.access_options["ask"].isChecked()
