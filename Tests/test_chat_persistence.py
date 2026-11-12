@@ -101,3 +101,22 @@ def test_ui_runs_two_checkpointed_blocks_and_resumes_after_undo(tmp_path, monkey
     assert Review.count == 3
     window.close()
     app.processEvents()
+
+
+def test_missing_task_checkpoint_never_erases_chat_messages(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    store = Workspace(tmp_path / "LocalWorkspace")
+    chat = store.new_chat(str(store.projects_dir))
+    chat["messages"] = [{"role": "user", "content": "Conservar este mensaje"}]
+    chat["active_task_id"] = "0" * 32
+    store.save_chat(chat)
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    window._load_chat(chat["id"])
+    assert window.conversation[0]["content"] == "Conservar este mensaje"
+    assert window.active_task is None and window.chat["task_error"]
+    window._save_chat()
+    assert store.load_chat(chat["id"])["messages"][0]["content"] == "Conservar este mensaje"
+    window.close()
+    app.processEvents()

@@ -814,11 +814,18 @@ class ChatWindow(QMainWindow):
             chat = self.workspace.load_chat(chat_id)
             if not chat:
                 return
+            task_id = chat.get("active_task_id")
+            task, task_error = None, ""
+            if task_id:
+                try:
+                    task = TaskLedger.load(self.workspace, chat["id"], task_id)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    task_error = str(exc)
             self._restoring = True
             self._clear_messages()
             self.chat = chat
-            task_id = chat.get("active_task_id")
-            self.active_task = TaskLedger.load(self.workspace, chat["id"], task_id) if task_id else None
+            self.active_task = task
+            self.chat["task_error"] = task_error
             self._ledger_running = False
             project = Path(chat.get("project") or self.workspace.projects_dir)
             self.files.working_root = project if project.is_dir() else self.workspace.projects_dir
@@ -876,7 +883,12 @@ class ChatWindow(QMainWindow):
         layout.addWidget(label)
         viewer = QPlainTextEdit()
         viewer.setReadOnly(True)
-        viewer.setPlainText(path.read_text(encoding="utf-8") if path.is_file() else "Este chat aún no tiene una tarea por bloques. Los renombrados crearán un inventario y Task.md automáticamente.")
+        fallback = self.chat.get("task_error")
+        if fallback:
+            fallback = "El registro de tarea requiere recuperación manual. Los mensajes del chat se conservaron.\n\n" + fallback
+        else:
+            fallback = "Este chat aún no tiene una tarea por bloques. Los renombrados crearán un inventario y Task.md automáticamente."
+        viewer.setPlainText(path.read_text(encoding="utf-8") if path.is_file() else fallback)
         layout.addWidget(viewer, 1)
         row = QHBoxLayout()
         resume = QPushButton("Reanudar bloque pendiente")

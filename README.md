@@ -4,7 +4,7 @@ Editor local para Windows, PySide6 y Ollama. Modelo fijo `qwen3.5:9b`, sin voz, 
 
 ## Instalar la aplicación
 
-Ejecuta `QwenLocal-Setup-0.2.2.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
+Ejecuta `QwenLocal-Setup-0.2.3.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
 
 El segundo paso puede copiar **OllamaRuntime** y **models** desde una copia local existente, por ejemplo `E:\QwenCodex`. La copia es opcional y ocupa aproximadamente 9 GB en este equipo. No se descargan modelos durante el asistente ni se copian chats o repositorios del origen. Con ese motor junto a la app, Qwen Local inicia Ollama automáticamente en localhost cuando hace falta.
 
