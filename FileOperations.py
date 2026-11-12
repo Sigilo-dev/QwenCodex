@@ -52,7 +52,7 @@ def is_link(path: Path) -> bool:
         return False
 
 
-def tree_fingerprint(root: Path) -> dict[str, str]:
+def tree_fingerprint(root: Path, include_repository=False) -> dict[str, str]:
     result = {}
     total = 0
     for current, dirs, files in os.walk(root, followlinks=False):
@@ -60,7 +60,8 @@ def tree_fingerprint(root: Path) -> dict[str, str]:
             path = Path(current) / name
             if is_link(path):
                 raise FileAccessError(f"Folder contains symbolic links or junctions: {path}")
-            if name in {".git", "LocalWorkspace", ".venv", "node_modules", "models", "OllamaRuntime"}:
+            protected = {"LocalWorkspace", "models", "OllamaRuntime"} | (set() if include_repository else {".git", ".venv", "node_modules"})
+            if name.casefold() in {value.casefold() for value in protected}:
                 raise FileAccessError(f"Folder contains a protected directory: {path}")
             relative = path.relative_to(root).as_posix()
             if path.is_dir():
@@ -152,6 +153,26 @@ class FileOperations:
         self.lsp_approved = False
         self.cancelled = lambda: False
         self.task_scopes = ()
+        self.authorization_handler = None
+
+    def request_access(self, path: Path, reason="access") -> bool:
+        """The UI owns the decision; a worker can only request it and wait."""
+        if self.authorization_handler is None or self.cancelled():
+            return False
+        if not self.authorization_handler(path, reason) or self.cancelled():
+            return False
+        self.authorize_root(self.authorization_root_for(path))
+        if self.task_scopes and path not in self.task_scopes:
+            self.task_scopes = (*self.task_scopes, path)
+        return True
+
+    def require_task_scope(self, path, scopes=None):
+        resolved = self.require_authorized(path)
+        roots = tuple(scopes) if scopes is not None else self.task_scopes
+        if roots and not any(resolved == root or root.is_dir() and resolved.is_relative_to(root) for root in roots):
+            if not self.request_access(resolved, "scope"):
+                raise FileAccessError(f"An operation is outside this task's declared scope: {resolved}")
+        return resolved
 
     def repository_index(self, roots=None):
         from RepositoryIntelligence import RepositoryIndex
@@ -196,7 +217,7 @@ class FileOperations:
             path = self.working_root / path
         return path.resolve(strict=False)
 
-    def require_authorized(self, path: str | Path) -> Path:
+    def require_authorized(self, path: str | Path, request_access=True) -> Path:
         raw = Path(path)
         if not raw.is_absolute() and self.working_root:
             raw = self.working_root / raw
@@ -211,12 +232,16 @@ class FileOperations:
                 part.casefold() in {".git", "ollamaruntime", "models", ".venv"} for part in resolved.parts):
             raise FileAccessError(f"Application or Git path is protected: {resolved}")
         if not any(self._is_within(resolved, root) for root in self.authorized_roots):
+            if request_access and self.request_access(resolved):
+                return self.require_authorized(resolved, request_access=False)
+            if request_access and self.authorization_handler:
+                raise FileAccessError(f"Access request was declined or cancelled: {resolved}")
             raise FileAccessError(f"Path is outside authorized folders: {resolved}")
         return resolved
 
     def is_authorized(self, path: str | Path) -> bool:
         try:
-            self.require_authorized(path)
+            self.require_authorized(path, request_access=False)
             return True
         except (FileAccessError, OSError):
             return False
@@ -574,9 +599,7 @@ class FileOperations:
             for item in changes:
                 for field in ("path", "destination"):
                     if field in item and self.task_scopes:
-                        path = self._model_path(item[field])
-                        if not any(path == root or root.is_dir() and path.is_relative_to(root) for root in self.task_scopes):
-                            raise FileAccessError(f"Operation exceeds this task's selected scope: {path}")
+                        self.require_task_scope(self._model_path(item[field]))
         if not isinstance(changes, list) or not changes:
             raise FileAccessError("The proposal contains no changes.")
         if len(changes) > 100:
@@ -766,15 +789,21 @@ class FileOperations:
             operation = {"operation": "mkdir", "path": str(source)}
             preview = f"+ Create empty folder: {source}"
         else:
-            if source in self.authorized_roots or not source.is_dir():
-                raise FileAccessError("The authorized root cannot be moved; choose a subfolder.")
+            if not source.is_dir():
+                raise FileAccessError("The source folder does not exist.")
+            if source in self.authorized_roots or source == self.working_root:
+                if not self.request_access(source, "move_root"):
+                    raise FileAccessError("Moving the working root folder requires task authorization.")
+            if source == Path(source.anchor) or any(self._is_within(protected, source) for protected in self.protected_roots):
+                raise FileAccessError("A drive root or a folder containing private application storage cannot be moved.")
             destination = self._model_path(item.get("destination", ""))
             if destination.exists() or self._is_within(destination, source):
                 raise FileAccessError("The destination exists or is inside the source.")
             self._ensure_parent(destination)
-            fingerprint = tree_fingerprint(source)
+            include_repository = self.authorization_handler is not None
+            fingerprint = tree_fingerprint(source, include_repository)
             operation = {"operation": "move_directory", "path": str(source),
-                         "destination": str(destination), "fingerprint": fingerprint}
+                         "destination": str(destination), "fingerprint": fingerprint, "include_repository": include_repository}
             preview = f"Move folder without changing its contents:\n- {source}\n+ {destination}\n\n{len(fingerprint)} entries backed up."
         return PreparedChanges({}, {}, {}, {source: preview}, label, operation)
 
@@ -821,8 +850,7 @@ class FileOperations:
             scoped_paths.extend(Path(plan.directory_operation[key]) for key in ("path", "destination") if key in plan.directory_operation)
         for path in scoped_paths:
             resolved = self.require_authorized(path)
-            if plan.task_scopes and not any(resolved == root or root.is_dir() and resolved.is_relative_to(root) for root in plan.task_scopes):
-                raise FileAccessError(f"Execution exceeds the task scope: {path}")
+            self.require_task_scope(resolved, plan.task_scopes)
         if on_progress:
             on_progress("Checking that files have not changed since the preview…")
         if history.pending:
@@ -903,7 +931,7 @@ class FileOperations:
         if operation["operation"] == "mkdir":
             if source.exists():
                 raise FileAccessError("The folder appeared after preview.")
-        elif destination.exists() or tree_fingerprint(source) != operation["fingerprint"]:
+        elif destination.exists() or tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]:
             raise FileAccessError("The folder changed after preview.")
         entry = history.stage_directory(plan.label, operation)
         entry["validation"] = plan.validation or {}
@@ -913,7 +941,7 @@ class FileOperations:
             if operation["operation"] == "mkdir":
                 source.mkdir()
             else:
-                if tree_fingerprint(source) != operation["fingerprint"]:
+                if tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]:
                     raise FileAccessError("The source changed while it was being backed up.")
                 os.rename(source, destination)
             applied = True
@@ -926,7 +954,15 @@ class FileOperations:
                     os.rename(destination, source)
             history.abort(entry)
             raise
+        if operation["operation"] == "move_directory":
+            self._relocate_working_root(source, destination)
         return {source: None, destination: b""} if source != destination else {source: b""}
+
+    def _relocate_working_root(self, source, destination):
+        if self.working_root and self._is_within(self.working_root, source):
+            self.working_root = destination / self.working_root.relative_to(source)
+        self.authorized_roots = [destination / root.relative_to(source) if self._is_within(root, source) else root for root in self.authorized_roots]
+        self.task_scopes = tuple(destination / root.relative_to(source) if self._is_within(root, source) else root for root in self.task_scopes)
 
     def undo_directory(self, operation):
         source = self.require_authorized(operation["path"])
@@ -936,9 +972,10 @@ class FileOperations:
             source.rmdir()
         else:
             destination = self.require_authorized(operation["destination"])
-            if source.exists() or tree_fingerprint(destination) != operation["fingerprint"]:
+            if source.exists() or tree_fingerprint(destination, operation.get("include_repository", False)) != operation["fingerprint"]:
                 raise FileAccessError("The folders changed; undo will not overwrite them.")
             os.rename(destination, source)
+            self._relocate_working_root(destination, source)
 
     @classmethod
     def _restore(cls, before, after):

@@ -61,7 +61,7 @@ class ChangeHistory:
                 shutil.copystat(source, destination)
                 return destination
             shutil.copytree(operation["path"], snapshot, symlinks=True, copy_function=durable_copy)
-            if tree_fingerprint(snapshot) != operation["fingerprint"]:
+            if tree_fingerprint(snapshot, operation.get("include_repository", False)) != operation["fingerprint"]:
                 raise RuntimeError("The folder backup does not match the preview.")
         self._manifest["entries"].append(entry)
         self._save()
@@ -211,7 +211,7 @@ class ChangeHistory:
                     destination = files.require_authorized(operation["destination"])
                     if destination.exists() and not source.exists():
                         files.undo_directory(operation)
-                    elif not source.is_dir() or destination.exists() or tree_fingerprint(source) != operation["fingerprint"]:
+                    elif not source.is_dir() or destination.exists() or tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]:
                         raise RuntimeError("The folder changed during interruption; review the backup manually.")
             else:
                 after = {item["path"]: item["sha256"] for item in entry["after"]}

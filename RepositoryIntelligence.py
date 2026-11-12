@@ -501,8 +501,7 @@ def inspect_requests(files, roots, requests, budget, snapshots, progress, cancel
             progress(f"Searching repository... {len(hits)} sampled matches found.")
         elif action in {"read_symbol", "read_section"}:
             path = files.require_authorized(request.get("path", ""))
-            if not any(path == root or root.is_dir() and path.is_relative_to(root) for root in roots):
-                raise FileAccessError("Inspection is outside this task's scope.")
+            files.require_task_scope(path, files.task_scopes or roots)
             raw = files.read_bytes(path)
             digest = sha256(raw)
             if path in snapshots and snapshots[path] != digest:
@@ -587,4 +586,14 @@ def packaged_smoke_check():
         files.apply_changes(plan, history)
         modified = b"newer" in path.read_bytes()
         files.undo(history)
-        return {**runtime_capabilities(), "index_symbols": len(symbols), "modified": modified, "restored_exactly": path.read_bytes() == original}
+        files.authorization_handler = lambda path, reason: True  # Full-access simulation, only inside this disposable fixture.
+        files.task_scopes = (source,)
+        (source / ".git").mkdir()
+        (source / ".git" / "config").write_bytes(b"[core]\r\n")
+        destination = root / "renamed source"
+        move = files.prepare_changes([{"operation": "move_directory", "path": str(source), "destination": str(destination)}])
+        files.apply_changes(move, history)
+        moved = files.working_root == destination and (destination / ".git" / "config").read_bytes() == b"[core]\r\n"
+        files.undo(history)
+        return {**runtime_capabilities(), "index_symbols": len(symbols), "modified": modified, "restored_exactly": path.read_bytes() == original,
+                "moved_working_root": moved, "restored_working_root": files.working_root == source, "restored_git_metadata": (source / ".git" / "config").read_bytes() == b"[core]\r\n"}

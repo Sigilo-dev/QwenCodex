@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import copy
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
@@ -438,7 +439,7 @@ class SettingsDialog(QDialog):
             self.map_budget.setRange(512, 4096)
             self.map_budget.setValue(parent.files.repository_budget // 2)
             form.addRow("Repository map budget (estimated tokens)", self.map_budget)
-            self.lsp_check = QCheckBox("Use installed LSP servers (requires task approval)")
+            self.lsp_check = QCheckBox("Use installed LSP servers (follows access mode)")
             self.lsp_check.setChecked(parent.workspace.state.get("settings", {}).get("allow_lsp", False))
             form.addRow(self.lsp_check)
             self.index_status = QLabel("Index is refreshed incrementally when a task starts.")
@@ -691,6 +692,7 @@ class ProjectTaskWorker(QThread):
             self.progress.emit("Searching files within the authorized paths…")
             instructions = load_instructions()
             instructions += "\nCurrent protocol: replace_all supports a boolean ignore_case (false by default). To remove every occurrence of a name from code and docs, use whole_word=false and ignore_case=true. Always use THIS task's scope and verified local counts, never the default folder."
+            instructions += "\nPaths needed by supported operations are authorized automatically in Full access; other modes request permission. Moving/renaming the working folder is supported with complete backups, including Git metadata, and reversible path updates. Return the structured operation; do not claim that a missing folder grant makes it impossible."
             instructions += "\nRepository tools: if more evidence is needed return kind=inspect, changes=[], requests=[{action:search,query:literal} or {action:read_symbol,path:exact path,symbol:name,line:declaration line} or {action:read_section,path:exact path,line:start}]. Up to two retrieval rounds. Syntax edits: structural_replace requires path,node_type,old_text,new_text,expected_count. edit_symbol requires path,symbol,line,old_text (entire declaration),new_text. semantic_rename requires path,line (1-based),character (0-based UTF-16),new_name; requires an approved compatible LSP and must never silently become a literal replacement. Imports and name references in the map are static candidates, not proof of binding."
             if self.ledger:
                 self.ledger.inventory(self.files, self.progress.emit, self.isInterruptionRequested)
@@ -761,13 +763,15 @@ class ProjectTaskWorker(QThread):
             if result.get("kind") == "proposal" and (not context_truncated or compact):
                 self.progress.emit("Response complete. Validating paths, matches, and content…")
                 scopes = [self.files.require_authorized(value) for value in self.requested_paths] or [self.files.working_root]
+                if self.files.authorization_handler and not self.files.task_scopes:
+                    self.files.task_scopes = tuple(scopes)
                 for item in result["changes"]:
                     for field in ("path", "destination"):
                         if field not in item:
                             continue
                         path = self.files.require_authorized(item[field])
-                        if not any(path == root or (root.is_dir() and path.is_relative_to(root)) for root in scopes):
-                            raise FileAccessError("An operation is outside this task's declared scope: " + str(path))
+                        self.files.require_task_scope(path, self.files.task_scopes or scopes)
+                        scopes = list(self.files.task_scopes or scopes)
                     if item.get("operation") == "delete":
                         path = self.files.require_authorized(item.get("path", ""))
                         if path not in snapshots or not self.files.prompt_names_file(self.prompt, path):
@@ -779,6 +783,9 @@ class ProjectTaskWorker(QThread):
                     self.ledger = TaskLedger.create(workspace, chat_id, self.prompt, roots)
                     self.ledger.inventory(self.files, self.progress.emit, self.isInterruptionRequested)
                     result["_ledger_id"] = self.ledger.state["id"]
+                if self.ledger and self.files.authorization_handler and self.files.task_scopes:
+                    self.ledger.state["scopes"] = list(dict.fromkeys([*self.ledger.state["scopes"], *map(str, self.files.task_scopes)]))
+                    self.ledger.save()
                 if self.ledger and self.ledger.set_operations(result["changes"], self.files):
                     result["_ledger_ready"] = True
                     self.completed.emit(result)
@@ -828,6 +835,8 @@ class ApplyChangesWorker(QThread):
 
 
 class ChatWindow(QMainWindow):
+    access_requested = Signal(object)
+
     def __init__(self):
         super().__init__()
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
@@ -872,6 +881,8 @@ class ChatWindow(QMainWindow):
         self._navigation_cache: dict[str, dict] = {}
         self._stream_buffer = ""
         self._build_ui()
+        self.access_requested.connect(self._resolve_file_access, Qt.ConnectionType.QueuedConnection)
+        self.files.authorization_handler = self._request_file_access
         self._refresh_navigation()
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
@@ -1117,7 +1128,7 @@ class ChatWindow(QMainWindow):
         options = (
             ("ask", "Ask for approval", "Review every file change and confirm repository clones.", "circle-check"),
             ("auto", "Approve for me", "Apply safe file edits with backups. Ask before folder moves, clones, or external paths.", "shield-check"),
-            ("full", "Full access", "No per-change prompts inside folders you authorize for this task. Path checks and backups stay active.", "shield"),
+            ("full", "Full access", "Automatically authorize task paths and supported changes. Path checks and backups stay active.", "shield"),
         )
         for mode, title, description, icon_name in options:
             option = QPushButton()
@@ -1190,7 +1201,7 @@ class ChatWindow(QMainWindow):
             "Qwen Codex never runs model-generated commands or opens a terminal.\n\n"
             "Ask for approval: preview and confirm every file change.\n\n"
             "Approve for me: automatically apply safe file edits with backups; ask before folder moves, clones, or external paths.\n\n"
-            "Full access: apply supported operations in folders you explicitly authorize for this task. Path validation, protected locations, hashes, and backups still apply.",
+            "Full access: automatically authorize paths needed by supported operations, including working-folder moves. Path validation, protected application storage, hashes, and backups still apply.",
         )
 
     def _toggle_maximized(self):
@@ -1386,7 +1397,7 @@ class ChatWindow(QMainWindow):
         self.workspace.state.setdefault("settings", {})["access_mode"] = mode
         self.workspace.save()
         self.access_button.setText({"ask": "Ask for approval", "auto": "Approve for me", "full": "Full access"}[mode])
-        self.access_button.setToolTip({"ask": "Review each diff before applying it.", "auto": "Apply safe project changes with backups; review folder operations, clones, and external paths.", "full": "Apply allowed operations within this task's authorized folders, with backups."}[mode])
+        self.access_button.setToolTip({"ask": "Review each diff before applying it.", "auto": "Apply safe project changes with backups; review folder operations, clones, and external paths.", "full": "Automatically authorize task paths and supported operations, with backups."}[mode])
         if hasattr(self, "access_options"):
             self._refresh_access_menu()
 
@@ -1905,6 +1916,36 @@ class ChatWindow(QMainWindow):
                 return False
         return True
 
+    def _request_file_access(self, path, reason):
+        request = {"path": Path(path), "reason": reason, "done": threading.Event(), "approved": False}
+        if QThread.currentThread() == self.thread():
+            self._resolve_file_access(request)
+        else:
+            self.access_requested.emit(request)
+        while not request["done"].wait(0.1):
+            if self.cancelled:
+                return False
+        return request["approved"] and not self.cancelled
+
+    def _resolve_file_access(self, request):
+        try:
+            if self.cancelled:
+                return
+            moving = request["reason"] == "move_root"
+            if not needs_approval(self.access_mode, external=not moving, directory=moving):
+                request["approved"] = True
+                return
+            path = request["path"]
+            title = "Authorize folder move" if moving else "Authorize task access"
+            detail = ("Allow this task to move or rename its working folder? A complete backup will be saved before moving it." if moving else "Allow this task to access this path? This also extends the task scope to this path.")
+            if self._processing:
+                self._task_progress("Waiting for path approval...")
+            request["approved"] = QMessageBox.question(self, title, detail + "\n\n" + str(path), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+            if self._processing and request["approved"]:
+                self._task_progress("Access granted. Continuing...")
+        finally:
+            request["done"].set()
+
     def send_prompt(self):
         if self._busy():
             return
@@ -1945,8 +1986,8 @@ class ChatWindow(QMainWindow):
         if self.workspace.state.get("settings", {}).get("allow_lsp", False) and re.search(r"(?i)renam|renombr", prompt):
             from LanguageServer import available_server
             servers = sorted({p for suffix in (".py", ".cpp") if (p := available_server(suffix))})
-            if servers and needs_approval(self.access_mode, external=True):
-                self.files.lsp_approved = QMessageBox.question(self, "Authorize local language server", "Allow a local language server for this task? It will receive an isolated copy of authorized source files.\n\n" + "\n".join(servers), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+            if servers:
+                self.files.lsp_approved = not needs_approval(self.access_mode, external=True) or QMessageBox.question(self, "Authorize local language server", "Allow a local language server for this task? It will receive an isolated copy of authorized source files.\n\n" + "\n".join(servers), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
         self.last_prompt = prompt
         self._task_message = None
         self._add_message("user", prompt)
@@ -2393,6 +2434,7 @@ class ChatWindow(QMainWindow):
             self._remember("Result needs verification.")
             return
         names = "\n".join("- " + chr(96) + str(path) + chr(96) for path in applied)
+        self._sync_moved_working_folder()
         if self.current_message:
             self.current_message.version_id = self.history._last()["id"]
             self.current_message.version_ids = list(dict.fromkeys([*getattr(self.current_message, "version_ids", []), self.current_message.version_id]))
@@ -2479,6 +2521,7 @@ class ChatWindow(QMainWindow):
             return
         try:
             label = self.files.undo(self.history)
+            self._sync_moved_working_folder()
             if self.active_task:
                 self.active_task.note_undo(label)
             self._add_message("assistant", f"**Change undone**\n\n{label}")
@@ -2487,6 +2530,14 @@ class ChatWindow(QMainWindow):
         self._release_task_access()
         self._save_chat()
         self._refresh_undo()
+
+    def _sync_moved_working_folder(self):
+        root = self.files.working_root
+        if root and root.is_dir() and self.chat.get("project") != str(root):
+            self.chat["project"] = str(root)
+            self.project_granted = True
+            self.workspace.add_project(root)
+            self._show_working_folder()
 
     def _refresh_undo(self):
         label = self.history.last_label

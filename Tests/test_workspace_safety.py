@@ -137,4 +137,5 @@ def test_git_and_private_data_remain_protected_in_all_access_modes(tmp_path):
     assert not needs_approval("auto")
     assert needs_approval("auto", directory=True)
     assert not needs_approval("full", directory=True)
-    assert all(needs_approval(mode, external=True) for mode in ("ask", "auto", "full"))
+    assert all(needs_approval(mode, external=True) for mode in ("ask", "auto"))
+    assert not needs_approval("full", external=True)

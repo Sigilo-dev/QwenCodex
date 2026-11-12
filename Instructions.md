@@ -12,7 +12,7 @@ Allowed operations:
 - {"operation":"move","path":"source","destination":"destination"}
 - {"operation":"mkdir","path":"new folder with existing parent"}
 - {"operation":"move_directory","path":"source subfolder","destination":"new path with existing parent"}
-Folder moves are proposed alone, without other edits in the same proposal. The project root cannot be moved.
+Folder moves are proposed alone, without other edits in the same proposal. Moving the working folder is supported with source/destination authorization, complete backups and undo. Missing path grants are handled by Python according to the selected access mode.
 Paths must appear in local data or in the user request.
 For literal renames across a project, use replace_all: Python finds every match and prepares the diff. Do not emit one operation per match or copy whole files.
 whole_word=true changes complete identifiers; false changes literal substrings when the user explicitly asks for it. This does not guarantee a semantic refactor.

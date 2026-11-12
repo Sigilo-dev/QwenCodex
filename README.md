@@ -4,7 +4,7 @@ A small, local Windows desktop app for working with project files through Qwen3.
 
 ## Install
 
-Run `QwenCodex-Setup-0.3.0.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
+Run `QwenCodex-Setup-0.3.1.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
 
 The optional second installer page can copy an existing local `OllamaRuntime` and `models` folder (about 9 GB on this machine). Nothing is downloaded during installation. Alternatively, install Ollama for Windows from [ollama.com/download/windows](https://ollama.com/download/windows), then run once:
 
@@ -37,7 +37,7 @@ Disposable repository indexes are stored separately in `%LOCALAPPDATA%\QwenCodex
 ## Use
 
 - The sidebar contains **Chats**, **New Chat**, **Versions**, **Plan by blocks**, and **Context settings**. Right-click a chat to open or delete it.
-- Choose a working folder from the conversation header. Use the plus button to attach text files or a folder. Absolute Windows paths pasted into a prompt are recognized. External paths require task-specific authorization.
+- Choose a working folder from the conversation header. Use the plus button to attach text files or a folder. Absolute Windows paths pasted into a prompt are recognized. New paths are automatically authorized in Full access; other modes ask for task-specific permission and continue when granted.
 - The composer grows as you type. **Enter** sends; **Ctrl+Enter** inserts a line break. **Ctrl+N** starts a fresh chat. A new chat has no previous messages or model conversation context.
 - The Ollama dot is green when the configured model is ready, yellow when Ollama is reachable but the model is missing, and red when the local service is unavailable. Hover for the current status.
 - Responses stream in the background. The activity indicator reports observable steps such as scanning, proposing, validating, backing up, and applying; it does not expose private model reasoning.
@@ -51,13 +51,13 @@ Disposable repository indexes are stored separately in `%LOCALAPPDATA%\QwenCodex
 |---|---|
 | Ask for approval | Preview and confirm each file diff and clone. Default for a fresh install. |
 | Approve for me | Apply safe file edits with backups; ask before folder moves, clones, or external paths. |
-| Full access | Apply supported operations inside folders explicitly authorized for this task, with backups and path checks. |
+| Full access | Automatically authorize task paths and supported operations, including working-folder moves, with backups and path checks. |
 
-The chosen mode is stored locally. A path in a prompt or selected folder authorizes that task only; temporary access is revoked when it ends. No mode gives Qwen a terminal or lets it modify chats, backups, Git metadata, models, or the application runtime.
+The chosen mode is stored locally. Path grants are scoped to the task; temporary access is revoked when it ends. No mode gives Qwen a terminal or lets it modify chats, backups, Git metadata, models, or the application runtime.
 
 ## File changes, preview, and recovery
 
-Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the authorized root cannot be moved. File text is limited to 64 MB per file and folder operations to 2 GB. Symlinks/junctions, binaries, dependencies, and protected paths are excluded.
+Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Symlinks/junctions, binaries, dependencies, and protected paths are excluded.
 
 Python calculates the diffs and validates every path, expected match count, and file hash. The preview is displayed in the chat with added/removed lines; apply or cancel from the same response card. Before writes, the app records before/after versions and a journal, writes through temporary files, and attempts rollback if a batch fails. It refuses to overwrite a file that changed after preview. **Versions** lets you inspect retained diffs, undo the last operation, and recover an interrupted write. Undo rechecks the current file to avoid overwriting unrelated edits.
 
@@ -77,6 +77,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.3.0.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.3.1.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

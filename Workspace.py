@@ -124,4 +124,4 @@ class Workspace:
 
 def needs_approval(mode: str, *, external: bool = False, directory: bool = False, clone: bool = False) -> bool:
     # The model cannot set mode or authorize roots. These are UI decisions.
-    return mode not in {"auto", "full"} or external or (mode == "auto" and (directory or clone))
+    return mode != "full" and (mode != "auto" or external or directory or clone)

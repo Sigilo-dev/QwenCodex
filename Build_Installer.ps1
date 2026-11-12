@@ -72,6 +72,7 @@ if (-not $qwenRepositoryProbe.WaitForExit(20000)) {
 if ($qwenRepositoryProbe.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $qwenRepositoryCheck)) { throw 'The packaged repository fixture failed.' }
 $qwenRepositoryResult = Get-Content -LiteralPath $qwenRepositoryCheck -Raw | ConvertFrom-Json
 if (-not $qwenRepositoryResult.modified -or -not $qwenRepositoryResult.restored_exactly -or $qwenRepositoryResult.index_symbols -lt 1) { throw 'Packaged index/edit/undo validation failed.' }
+if (-not $qwenRepositoryResult.moved_working_root -or -not $qwenRepositoryResult.restored_working_root -or -not $qwenRepositoryResult.restored_git_metadata) { throw 'Packaged working-folder move and recovery failed.' }
 $qwenCompiler = Join-Path $PSScriptRoot 'tools\InnoSetup\ISCC.exe'
 if (-not (Test-Path -LiteralPath $qwenCompiler)) {
     $qwenCompiler = (Get-Command ISCC.exe -ErrorAction Stop).Source
