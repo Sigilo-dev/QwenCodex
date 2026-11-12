@@ -1,0 +1,32 @@
+# Seguridad del arnés local
+
+Esta es una revisión de diseño y de controles con pruebas locales; no es una auditoría independiente ni una garantía de aislamiento del sistema operativo.
+
+## Referencias revisadas
+
+- [Aider: integración con Git](https://aider.chat/docs/git.html): historial de cada edición y posibilidad de revertir. Aquí se conserva el estado anterior y posterior en archivos locales, sin hacer commits automáticos en el repositorio del usuario.
+- [OpenHands: arquitectura de seguridad](https://github.com/OpenHands/docs/blob/main/sdk/arch/security.mdx): política de confirmación separada de la ejecución y validación de cada acción. Aquí el riesgo se determina por el tipo de operación y sus rutas; una clasificación escrita por el modelo no concede permisos.
+- [OWASP: prevención de prompt injection](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html): mínimo privilegio, validar argumentos junto a la herramienta y tratar los datos externos como no confiables. Un prompt del sistema por sí solo no es una barrera de seguridad.
+
+No se incorporó ninguno de esos frameworks ni se ejecutó código descargado de repositorios de arneses. Se implementaron sus medidas aplicables en el motor pequeño de Python.
+
+## Controles implementados
+
+- El modelo fijo solo devuelve JSON. No recibe una terminal, eval, exec, plugins ni herramientas de red. Python acepta una lista cerrada de operaciones de texto y carpetas.
+- Rutas canónicas dentro de raíces autorizadas; permisos externos concedidos para la tarea y revocados al finalizar. Los chats, memoria, versiones, .git, modelos y runtime están protegidos contra acceso del modelo.
+- Se rechazan symlinks y reparse points/junctions; se validan origen y destino. Mover la raíz autorizada o sobrescribir un destino existente está prohibido.
+- Pedir aprobación revisa cada diff. Aprobar por mí permite archivos dentro del proyecto y pide revisión para carpetas y clones. Acceso completo permite operaciones de la lista cerrada en el ámbito autorizado, con las mismas comprobaciones y respaldos. Una ruta externa sigue requiriendo aprobación.
+- Los respaldos anteriores y posteriores y el diario JSON se guardan antes de escribir. Escrituras temporales, comprobaciones SHA-256, reversión si falla el lote y recuperación explícita de operaciones interrumpidas.
+- Mover carpetas conserva binarios y carpetas vacías, hace un inventario de hashes y copia completa previa. Se limita a una carpeta por operación, hasta 2 GB, sin directorios protegidos o dependencias voluminosas.
+- Deshacer y recuperar rechazan cambios ajenos posteriores; no se eliminan archivos nuevos que el usuario haya añadido a una carpeta creada.
+- Memoria escrita solo por el usuario, separada por proyecto. Historial de chat completo en disco, selección acotada de turnos en cada petición y búsqueda local de fragmentos. El indicador de contexto es una estimación.
+- GitHub se clona con argumentos fijos, HTTPS, configuración aislada, hooks/filtros desactivados y solo el Credential Manager incluido junto al Git seleccionado. No se ejecuta el texto de comandos pegados.
+- Una sola instancia por instalación protege el historial de escrituras concurrentes de la aplicación.
+
+## Límites reales
+
+La app se ejecuta con la cuenta de Windows del usuario. Los controles son del motor, no un sandbox de Windows: otro proceso con acceso al disco puede cambiar archivos durante una operación. Las comprobaciones reducen ese riesgo, pero no sustituyen aislamiento del sistema operativo. No se promete resistencia absoluta a prompt injection; una edición propuesta puede ser incorrecta aunque pase la validación de contexto textual. Usa Pedir aprobación para trabajos sensibles.
+
+Los chats y respaldos son locales, sin cifrado adicional. La desinstalación los conserva. `.gitignore` evita incluir LocalWorkspace en este repositorio; un push manual forzado fuera de esta app sigue siendo responsabilidad del usuario.
+
+Las pruebas cubren rutas fuera de ámbito, cambios concurrentes, recuperación parcial, respaldos persistentes, movimientos, destinos existentes y la invocación fija de Git. La autenticación privada depende del Git Credential Manager del equipo.

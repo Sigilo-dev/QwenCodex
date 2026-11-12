@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -216,6 +217,13 @@ class GitHubCloneWorker(QThread):
         # caller-provided GitHubRepository dataclass as proof of a safe URL/name.
         self.root = Path(root).absolute()
         self.repositories = [validate_github_url(item.url) for item in repositories]
+        self.cancelled = threading.Event()
+        self.process = None
+
+    def cancel(self):
+        self.cancelled.set()
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
 
     def run(self):
         git = shutil.which("git")
@@ -249,6 +257,9 @@ class GitHubCloneWorker(QThread):
                         or name.upper() == "GIT_CONFIG_PARAMETERS"):
                     env.pop(name, None)
             for index, repository in enumerate(self.repositories, start=1):
+                if self.cancelled.is_set():
+                    errors.append("Clonación detenida. Los repositorios ya terminados se conservan.")
+                    break
                 self.progress.emit(f"Clonando {index}/{len(self.repositories)} · {repository.name}…")
                 destination = self.root / repository.name
                 if destination.exists() or destination.is_symlink():
@@ -282,6 +293,7 @@ class GitHubCloneWorker(QThread):
                         errors="replace",
                         shell=False,
                     )
+                    self.process = process
                     tail: list[str] = []
                     if process.stdout:
                         for line in process.stdout:

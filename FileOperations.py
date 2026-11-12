@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterable
 
 SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml"}
-EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build"}
+EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime"}
 MAX_FILE_BYTES = 1_000_000
 SENSITIVE_PATTERNS = {
     "email": re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"),
@@ -36,6 +36,41 @@ class PreparedChanges:
     expected_hashes: dict[Path, str | None]
     diffs: dict[Path, str]
     label: str = "Cambios propuestos"
+    directory_operation: dict | None = None
+
+
+def is_link(path: Path) -> bool:
+    try:
+        return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+    except FileNotFoundError:
+        return False
+
+
+def tree_fingerprint(root: Path) -> dict[str, str]:
+    result = {}
+    total = 0
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            path = Path(current) / name
+            if is_link(path):
+                raise FileAccessError(f"La carpeta contiene enlaces o junctions: {path}")
+            if name in {".git", "LocalWorkspace", ".venv", "node_modules", "models", "OllamaRuntime"}:
+                raise FileAccessError(f"La carpeta contiene un directorio protegido: {path}")
+            relative = path.relative_to(root).as_posix()
+            if path.is_dir():
+                result[relative] = "directory"
+            elif path.is_file():
+                total += path.stat().st_size
+                if total > 2_000_000_000:
+                    raise FileAccessError("El movimiento supera 2 GB; divide la carpeta para respaldarla con seguridad.")
+                digest = hashlib.sha256()
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                result[relative] = digest.hexdigest()
+            else:
+                raise FileAccessError(f"Tipo de archivo especial no permitido: {path}")
+    return result
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -101,9 +136,10 @@ def parse_prompt_paths(text: str) -> list[str]:
     return found
 
 class FileOperations:
-    def __init__(self):
+    def __init__(self, protected_roots=()):
         self.working_root: Path | None = None
         self.authorized_roots: list[Path] = []
+        self.protected_roots = [Path(path).resolve() for path in protected_roots]
 
     @staticmethod
     def _is_within(path: Path, root: Path) -> bool:
@@ -117,16 +153,23 @@ class FileOperations:
         root = Path(folder).expanduser().resolve()
         if not root.is_dir():
             raise FileAccessError(f"La carpeta no existe: {root}")
-        self.working_root = root
         self.authorize_root(root)
+        self.working_root = root
         return root
 
     def authorize_root(self, folder: str | Path) -> Path:
         root = Path(folder).expanduser().resolve()
         if not root.is_dir():
             raise FileAccessError(f"La ruta autorizada debe ser una carpeta: {root}")
-        if not any(self._is_within(root, item) for item in self.authorized_roots):
+        added = not any(self._is_within(root, item) for item in self.authorized_roots)
+        if added:
             self.authorized_roots.append(root)
+        try:
+            self.require_authorized(root)
+        except FileAccessError:
+            if added:
+                self.authorized_roots.remove(root)
+            raise
         return root
 
     def resolve_path(self, raw: str | Path) -> Path:
@@ -138,7 +181,19 @@ class FileOperations:
         return path.resolve(strict=False)
 
     def require_authorized(self, path: str | Path) -> Path:
+        raw = Path(path)
+        if not raw.is_absolute() and self.working_root:
+            raw = self.working_root / raw
+        if any(is_link(parent) for parent in (raw, *raw.parents)):
+            raise FileAccessError(f"No se accede a través de enlaces o junctions: {raw}")
         resolved = self.resolve_path(path)
+        for index, part in enumerate(resolved.parts):
+            if part.casefold() == "localworkspace" and (
+                    index + 1 >= len(resolved.parts) or resolved.parts[index + 1].casefold() != "projects"):
+                raise FileAccessError(f"Almacenamiento privado de chats y versiones: {resolved}")
+        if any(self._is_within(resolved, root) for root in self.protected_roots) or any(
+                part.casefold() in {".git", "ollamaruntime", "models", ".venv"} for part in resolved.parts):
+            raise FileAccessError(f"Ruta protegida de la aplicación o de Git: {resolved}")
         if not any(self._is_within(resolved, root) for root in self.authorized_roots):
             raise FileAccessError(f"Ruta fuera de las carpetas autorizadas: {resolved}")
         return resolved
@@ -176,7 +231,7 @@ class FileOperations:
         return resolved
 
     def read_bytes(self, path: str | Path) -> bytes:
-        resolved = self._safe_path(self.resolve_path(path))
+        resolved = self._safe_path(path)
         self._check_supported(resolved)
         if not resolved.is_file():
             raise FileAccessError(f"No es un archivo: {resolved}")
@@ -196,7 +251,7 @@ class FileOperations:
                     yield safe_root
                 continue
             for current, dirs, files in os.walk(safe_root, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not (Path(current) / d).is_symlink()]
+                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not is_link(Path(current) / d)]
                 for name in files:
                     path = Path(current) / name
                     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
@@ -270,7 +325,7 @@ class FileOperations:
     def build_context(self, prompt: str, requested_paths=(), max_chars=24000) -> str:
         direct_files, direct_dirs = [], []
         for raw in requested_paths:
-            path = self._safe_path(self.resolve_path(raw))
+            path = self._safe_path(raw)
             if path.is_file():
                 direct_files.append(path)
             elif path.is_dir():
@@ -419,7 +474,7 @@ class FileOperations:
     def _model_path(self, raw: str) -> Path:
         if not isinstance(raw, str) or not raw.strip():
             raise FileAccessError("La propuesta contiene una ruta vacía.")
-        return self.require_authorized(self.resolve_path(raw.strip()))
+        return self.require_authorized(raw.strip())
 
     def _ensure_parent(self, path: Path):
         parent = self.require_authorized(path.parent)
@@ -431,6 +486,17 @@ class FileOperations:
     def prepare_changes(self, changes: list[dict], label="Cambios propuestos") -> PreparedChanges:
         if not isinstance(changes, list) or not changes:
             raise FileAccessError("La propuesta no contiene cambios.")
+        if len(changes) > 100:
+            raise FileAccessError("Limita cada propuesta a 100 operaciones.")
+        for item in changes:
+            if not isinstance(item, dict):
+                raise FileAccessError("Operación inválida.")
+            op = item.get("operation")
+            source = self._model_path(item.get("path", ""))
+            if op in {"mkdir", "move_directory"} or (op in {"rename", "move"} and source.is_dir()):
+                if len(changes) != 1:
+                    raise FileAccessError("Mueve o crea una carpeta por propuesta. Edita sus archivos en la siguiente tarea.")
+                return self._prepare_directory(item, label)
         paths, before, virtual = {}, {}, {}
         def key(path): return str(path).casefold()
         def register(raw, allow_missing=False):
@@ -513,12 +579,36 @@ class FileOperations:
         after, hashes = {}, {}
         for k, path in paths.items():
             old, new = before[path], virtual[k]
+            if new is not None and len(new) > MAX_FILE_BYTES:
+                raise FileAccessError(f"El resultado supera 1 MB: {path}")
             if old != new:
                 after[path] = new
                 hashes[path] = sha256(old) if old is not None else None
         if not after:
             raise FileAccessError("La propuesta no produciría cambios.")
+        before = {path: before[path] for path in after}
         return PreparedChanges(before, after, hashes, self._make_diffs(before, after), label)
+
+    def _prepare_directory(self, item: dict, label: str) -> PreparedChanges:
+        source = self._model_path(item.get("path", ""))
+        if item["operation"] == "mkdir":
+            if source.exists():
+                raise FileAccessError(f"El destino ya existe: {source}")
+            self._ensure_parent(source)
+            operation = {"operation": "mkdir", "path": str(source)}
+            preview = f"+ Crear carpeta vacía: {source}"
+        else:
+            if source in self.authorized_roots or not source.is_dir():
+                raise FileAccessError("No se mueve la raíz autorizada; selecciona una subcarpeta.")
+            destination = self._model_path(item.get("destination", ""))
+            if destination.exists() or self._is_within(destination, source):
+                raise FileAccessError("El destino existe o está dentro del origen.")
+            self._ensure_parent(destination)
+            fingerprint = tree_fingerprint(source)
+            operation = {"operation": "move_directory", "path": str(source),
+                         "destination": str(destination), "fingerprint": fingerprint}
+            preview = f"Mover carpeta sin cambiar contenido:\n- {source}\n+ {destination}\n\n{len(fingerprint)} entradas respaldadas."
+        return PreparedChanges({}, {}, {}, {source: preview}, label, operation)
 
     @staticmethod
     def _display(data):
@@ -555,6 +645,10 @@ class FileOperations:
                 temporary.unlink(missing_ok=True)
 
     def apply_changes(self, plan: PreparedChanges, history):
+        if history.pending:
+            raise FileAccessError("Hay una operación interrumpida. Recupérala desde Versiones antes de continuar.")
+        if plan.directory_operation:
+            return self._apply_directory(plan, history)
         for path, expected in plan.expected_hashes.items():
             if expected is None:
                 if path.exists():
@@ -568,7 +662,14 @@ class FileOperations:
             if data is not None and not path.parent.is_dir():
                 raise FileAccessError(f"La carpeta de destino ya no existe: {path.parent}")
         entry = history.stage(plan.label, plan.before, plan.after)
+        mutated = False
         try:
+            for path, expected in plan.expected_hashes.items():
+                self.require_authorized(path)
+                actual = sha256(path.read_bytes()) if path.is_file() else None
+                if actual != expected:
+                    raise FileAccessError(f"El archivo cambió mientras se respaldaba: {path}")
+            mutated = True
             for path, data in plan.after.items():
                 if data is not None:
                     self._atomic_write(path, data)
@@ -577,9 +678,54 @@ class FileOperations:
                     path.unlink(missing_ok=True)
             history.commit(entry)
         except Exception:
-            self._restore(plan.before, plan.after)
+            if mutated:
+                self._restore(plan.before, plan.after)
+            history.abort(entry)
             raise
         return plan.after
+
+    def _apply_directory(self, plan, history):
+        operation = plan.directory_operation
+        source = self.require_authorized(operation["path"])
+        destination = self.require_authorized(operation["destination"]) if "destination" in operation else source
+        self._ensure_parent(destination)
+        if operation["operation"] == "mkdir":
+            if source.exists():
+                raise FileAccessError("La carpeta apareció después de la vista previa.")
+        elif destination.exists() or tree_fingerprint(source) != operation["fingerprint"]:
+            raise FileAccessError("La carpeta cambió después de la vista previa.")
+        entry = history.stage_directory(plan.label, operation)
+        applied = False
+        try:
+            if operation["operation"] == "mkdir":
+                source.mkdir()
+            else:
+                if tree_fingerprint(source) != operation["fingerprint"]:
+                    raise FileAccessError("El origen cambió mientras se respaldaba.")
+                os.rename(source, destination)
+            applied = True
+            history.commit(entry)
+        except Exception:
+            if applied:
+                if operation["operation"] == "mkdir":
+                    source.rmdir()
+                else:
+                    os.rename(destination, source)
+            history.abort(entry)
+            raise
+        return {source: None, destination: b""} if source != destination else {source: b""}
+
+    def undo_directory(self, operation):
+        source = self.require_authorized(operation["path"])
+        if operation["operation"] == "mkdir":
+            if any(source.iterdir()):
+                raise FileAccessError("La carpeta creada ya contiene archivos; no se elimina.")
+            source.rmdir()
+        else:
+            destination = self.require_authorized(operation["destination"])
+            if source.exists() or tree_fingerprint(destination) != operation["fingerprint"]:
+                raise FileAccessError("Las carpetas cambiaron; no se sobrescriben al deshacer.")
+            os.rename(destination, source)
 
     @classmethod
     def _restore(cls, before, after):
@@ -596,6 +742,8 @@ class FileOperations:
             raise FileAccessError("Falló la reversión automática: " + "; ".join(errors))
 
     def undo(self, history):
+        for raw in history.last_paths:
+            self.require_authorized(raw)
         def restore_authorized(before, after):
             for path in set(before) | set(after):
                 candidate = Path(path)
@@ -604,4 +752,4 @@ class FileOperations:
                     raise FileAccessError(f"No se restaura a través de enlaces simbólicos: {resolved}")
             self._restore(before, after)
 
-        return history.undo(restore_authorized)
+        return history.undo(restore_authorized, self.undo_directory)

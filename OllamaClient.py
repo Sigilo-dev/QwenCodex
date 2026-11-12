@@ -4,6 +4,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+import threading
 from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
@@ -19,6 +20,13 @@ class OllamaClient:
     def __init__(self, base_url: str = OLLAMA_URL):
         self.base_url = base_url.rstrip("/")
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.cancelled = threading.Event()
+        self.response = None
+
+    def cancel(self):
+        self.cancelled.set()
+        if self.response is not None:
+            threading.Thread(target=self.response.close, daemon=True).start()
 
     def check(self) -> list[str]:
         request = urllib.request.Request(
@@ -40,6 +48,7 @@ class OllamaClient:
         num_ctx: int,
         on_text: Callable[[str], None] | None = None,
     ) -> dict:
+        self.cancelled.clear()
         body = {
             "model": model,
             "messages": messages,
@@ -62,7 +71,7 @@ class OllamaClient:
         pieces: list[str] = []
         last_displayed = ""
         try:
-            response = self.opener.open(request, timeout=1800)
+            response = self.opener.open(request, timeout=120)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:800]
             raise OllamaError(f"Ollama devolvió HTTP {exc.code}: {detail}") from exc
@@ -72,8 +81,11 @@ class OllamaClient:
             ) from exc
 
         try:
+            self.response = response
             with response:
                 for raw_line in response:
+                    if self.cancelled.is_set():
+                        raise OllamaError("Solicitud detenida por el usuario.")
                     if not raw_line.strip():
                         continue
                     try:
@@ -97,6 +109,8 @@ class OllamaClient:
                         break
         except (urllib.error.URLError, OSError) as exc:
             raise OllamaError("La conexión con Ollama se interrumpió durante la respuesta.") from exc
+        finally:
+            self.response = None
 
         raw_text = "".join(pieces).strip()
         if not raw_text:

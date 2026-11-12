@@ -6,3 +6,13 @@ models/
 OllamaRuntime/
 downloads/
 data/
+/LocalWorkspace/
+/build/
+/dist/
+/release/
+/tools/
+*.spec
+/QwenLocal.exe
+/_internal/
+/unins*.exe
+/unins*.dat

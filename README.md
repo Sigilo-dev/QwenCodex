@@ -1,85 +1,84 @@
 # Qwen Local
 
-Aplicación de escritorio para Windows que conversa con Qwen3.5 ejecutado localmente por Ollama y prepara cambios sobre archivos para revisión humana.
+Editor local para Windows, PySide6 y Ollama. Modelo fijo `qwen3.5:9b`, sin voz, cuentas, cloud, terminal del modelo ni frameworks de agentes.
 
-## Requisitos
+## Instalar la aplicación
 
-- Windows 10/11
-- Python 3.11 o posterior
-- Ollama instalado y ejecutándose en este equipo
-- El modelo qwen3.5:9b descargado en Ollama
-- Git for Windows para usar la clonación opcional desde GitHub
+Ejecuta `QwenLocal-Setup-0.2.1.exe`. El asistente permite elegir la carpeta de instalación; propone `E:\QwenLocal` cuando existe ese disco. Python y PySide6 van incluidos.
 
-## Instalación
+El segundo paso puede copiar **OllamaRuntime** y **models** desde una copia local existente, por ejemplo `E:\QwenCodex`. La copia es opcional y ocupa aproximadamente 9 GB en este equipo. No se descargan modelos durante el asistente ni se copian chats o repositorios del origen. Con ese motor junto a la app, Qwen Local inicia Ollama automáticamente en localhost cuando hace falta.
 
-1. Instala Ollama desde [ollama.com/download/windows](https://ollama.com/download/windows) y abre la aplicación de Ollama.
-2. Abre PowerShell y descarga el modelo:
+También puedes usar Ollama ya instalado en Windows. Instálalo desde [ollama.com/download/windows](https://ollama.com/download/windows) y descarga el modelo una vez:
 
-   ```powershell
-   ollama pull qwen3.5:9b
-   ```
+```powershell
+ollama pull qwen3.5:9b
+```
 
-3. Entra en la carpeta del proyecto y crea un entorno virtual:
+Después abre **Qwen Local** desde el acceso directo. La API se usa únicamente en `127.0.0.1:11434`. Git for Windows es necesario para la clonación opcional desde GitHub. La instalación y el uso diario no requieren administrador si eliges una carpeta donde puedas escribir.
 
-   ```powershell
-   cd E:\QwenCodex
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   ```
+## Datos privados y proyectos
 
-4. Instala las dependencias:
+Todo el almacenamiento de la aplicación está junto al ejecutable instalado, aunque el proyecto esté en otro disco:
 
-   ```powershell
-   python -m pip install -r Requirements.txt
-   ```
+```text
+CarpetaDeInstalacion/
+  QwenLocal.exe
+  LocalWorkspace/
+    Projects/       # destino predeterminado de los repositorios clonados
+    Chats/          # conversaciones y borradores JSON
+    Versions/       # diario y estados anteriores/posteriores de cada cambio
+    workspace.json # proyectos registrados, contexto y memoria por proyecto
+  OllamaRuntime/   # opcional
+  models/          # opcional
+```
 
-5. Inicia la aplicación:
-
-   ```powershell
-   .\Run_Qwen_Local.bat
-   ```
-
-El lanzador abre la interfaz y, si existe OllamaRuntime en la carpeta, inicia Ollama en segundo plano usando `models` como directorio local de modelos. Si no existe ese runtime, usa Ollama instalado en Windows.
-
-En esta copia local, el entorno .venv, OllamaRuntime y el modelo quedan en E:\QwenCodex. Esos componentes están excluidos de Git; al clonar el repositorio, instala los requisitos y Ollama siguiendo estos pasos.
+Los chats y versiones no se guardan dentro de un repositorio clonado ni dentro de proyectos externos. La carpeta `LocalWorkspace/`, los modelos, el runtime y los artefactos de build están excluidos de Git. La desinstalación conserva `LocalWorkspace` y el motor/modelo opcional; puedes copiarlos para migrar tus datos. La app necesita escritura en su carpeta de instalación.
 
 ## Uso
 
-- Pulsa **Elegir carpeta** para seleccionar el proyecto de trabajo.
-- También puedes incluir rutas absolutas de Windows en el prompt. Antes de leer una ruta fuera de las autorizadas, Qwen Local pedirá autorización para esa carpeta durante la sesión.
-- Escribe preguntas o instrucciones. La aplicación busca primero archivos por nombre y contenido y manda al modelo fragmentos relevantes, dentro del límite de contexto configurado.
-- Las modificaciones se presentan en una vista previa unificada. **Aplicar cambios** es la única acción que escribe en los archivos.
-- **Deshacer** revierte la última operación aplicada. El historial sobrevive al reinicio.
-- Para clonar, indica los nombres de los repositorios o pega sus URLs HTTPS de GitHub. Incluye una carpeta de destino, por ejemplo: `Clona estos repositorios en E:\Repos`. Si ya elegiste una carpeta con **Elegir carpeta**, también se puede usar como destino.
-- Cuando escribes nombres, Qwen propone una lista JSON de URLs. La app enseña cada URL y su ruta destino en **Detalles** y requiere confirmación; si la propuesta no es correcta, cancela y pega las URLs correctas.
-- También puedes pegar una lista de comandos antigua: la app toma únicamente URLs válidas de GitHub y la carpeta destino. Nunca ejecuta el texto del comando pegado.
-- Si Git for Windows incluye Git Credential Manager, la app puede reutilizar la cuenta ya iniciada para repositorios privados; no guarda credenciales ni acepta helpers configurados por terceros.
+- La barra lateral permite abrir proyectos y retomar chats. Puede ocultarse desde el encabezado.
+- `+` añade rutas de archivos de texto o abre una carpeta. También puedes pegar rutas absolutas de Windows con espacios, preferiblemente entre acentos graves o comillas.
+- El compositor crece al escribir; `Ctrl + Enter` envía. El botón se convierte en **Detener** durante la inferencia o clonación. Una transacción de escritura que ya está aplicándose finaliza o se revierte; no se corta a la mitad.
+- La búsqueda de nombres y contenido se hace localmente. Qwen recibe fragmentos relevantes y turnos recientes, no todo el proyecto. El historial completo permanece en disco. El indicador muestra una estimación del uso de contexto; Configuración permite ajustar tokens y turnos, sin cambiar el modelo.
+- **Memoria del proyecto** permite escribir hasta 1500 caracteres de preferencias compartidas por sus chats. Solo el usuario edita esa memoria. Los archivos leídos no pueden añadir notas persistentes ni conceder permisos.
+- Las rutas de resultados son clicables; el menú contextual abre la ubicación en Explorer. Los bloques de código conservan su contenido y no se convierten en enlaces rotos.
 
-## Protección y límites
+## Permisos por tarea
 
-- Qwen propone operaciones JSON; Python valida rutas, coincidencias, contexto y estado de los archivos antes de presentar el diff.
-- La app nunca ejecuta código generado ni comandos arbitrarios. Su única excepción es una invocación fija de `git clone` con URL HTTPS de `github.com`, después de mostrar el destino exacto y recibir confirmación. No ejecuta `git config --global` ni usa la configuración global o del sistema de Git. Solo habilita el helper oficial Git Credential Manager si está instalado junto a Git for Windows; no ejecuta helpers personalizados. Desactiva hooks, filtros externos, protocolos locales y la descarga automática de Git LFS.
-- Cada repositorio se clona primero en una carpeta temporal y solo se mueve al destino cuando termina bien. Un fallo no borra los repositorios que sí se descargaron. Los destinos que ya existen se omiten sin sobrescribirlos. Se activa `core.longpaths` solo para esa invocación de Git, sin cambiar la configuración global.
-- Solo se leen los tipos de texto y código enumerados en FileOperations.py. Se omiten .git, node_modules, .venv, dist y build, además de archivos binarios.
-- Los enlaces simbólicos a rutas fuera de las carpetas autorizadas no se siguen.
-- Si un archivo cambia tras preparar la vista previa, la aplicación rechaza el plan.
-- Las copias para deshacer y su manifiesto se guardan en `data` junto a la aplicación. Las carpetas autorizadas no se conservan después de cerrar la app; el botón **Deshacer** vuelve a pedir permiso si hace falta.
-- La inferencia se hace en Ollama local; el contenido del proyecto no se envía a servicios externos ni se guarda en logs. GitHub solo recibe las peticiones de clonación solicitadas.
+| Opción | Comportamiento |
+|---|---|
+| Pedir aprobación | Presenta cada diff antes de escribir y confirma clones. Es la opción inicial de cada arranque. |
+| Aprobar por mí | Aplica ediciones de archivos dentro del proyecto con respaldo; pide revisar carpetas, clones y operaciones externas. |
+| Acceso completo | Aplica las operaciones permitidas en el ámbito autorizado con los mismos respaldos y validación. No concede acceso global al equipo ni habilita comandos. |
 
-## Pruebas
+Una ruta externa al ámbito seleccionado requiere autorización explícita para esa tarea. Se revoca al terminar. Al retomar un chat después de reiniciar, las rutas externas se vuelven a autorizar. Ningún modo permite que Qwen modifique chats, versiones, `.git`, modelos o el runtime.
 
-Con el entorno virtual activo:
+## Cambios, carpetas y recuperación
+
+El motor admite reemplazos literales, parches por contexto exacto, creación de archivos de texto, renombrado y movimiento de archivos, creación de carpetas vacías y movimiento/renombrado de subcarpetas. No se sobrescriben destinos existentes ni se mueve la raíz autorizada.
+
+Una operación de carpeta se propone sola, hasta 2 GB. Conserva binarios y carpetas vacías, rechaza symlinks/junctions y directorios protegidos o de dependencias (`.git`, `node_modules`, `.venv`, modelos). Los archivos internos se pueden editar en una tarea posterior. La edición de texto mantiene los límites de tipos compatibles y 1 MB por archivo.
+
+Antes de escribir se valida el contenido actual, se guardan las versiones anterior y posterior y se persiste un diario. Se revalida después del respaldo. Si falla el lote se intenta revertirlo y se conservan los respaldos. **Versiones** muestra todos los cambios retenidos y sus diffs; **Deshacer** revierte la última operación aplicada, también tras reiniciar. Puedes deshacer varias operaciones consecutivas. Si un archivo cambió después, la app rechaza la reversión para conservarlo.
+
+Si el proceso se interrumpió durante una transacción, no se permiten nuevas escrituras hasta usar **Versiones → Recuperar interrupción**. La recuperación comprueba que cada archivo corresponda al estado anterior o al propuesto; un cambio ajeno requiere revisión manual del respaldo.
+
+## Clonar desde GitHub
+
+Ejemplo: `Clona https://github.com/owner/repo en E:\Repos`. Sin destino explícito se usa el proyecto seleccionado, inicialmente `LocalWorkspace/Projects`. También puedes dar nombres: Qwen propone URLs que deben revisarse. Una lista antigua de comandos se interpreta como datos para extraer URLs y destinos; nunca se ejecuta su texto.
+
+La app permite hasta 20 URLs HTTPS canónicas de GitHub por tarea. Usa una invocación fija de `git clone`, configuración aislada y `core.longpaths` solo para esa operación. Desactiva hooks, filtros externos, protocolos locales y Git LFS automático. Solo permite Git Credential Manager instalado junto al Git seleccionado para reutilizar una cuenta existente. Los clones terminan primero en una carpeta temporal; los destinos existentes se omiten y los fallos se reportan por repositorio. Los clones completos aparecen en Proyectos.
+
+## Desarrollo y pruebas
 
 ```powershell
-python -m pytest -q
+cd E:\QwenCodex
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r Requirements.txt
+.\Run_Qwen_Local.bat
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-## Archivos principales
+El lanzador también admite el motor portátil. Para crear el instalador instala [Inno Setup](https://jrsoftware.org/isdl.php) y ejecuta `Build_Installer.ps1`. El script instala la versión fijada de PyInstaller dentro de `.venv`, construye `dist/QwenLocal` y crea el asistente en `release`. No empaqueta datos de usuario ni los 9 GB del modelo: el asistente puede copiarlos de una instalación local elegida.
 
-- Main.py: inicio de la aplicación.
-- ChatWindow.py: ventana, mensajes, vista previa y autorización.
-- OllamaClient.py: API local y streaming en hilo.
-- FileOperations.py: búsqueda, validación, diffs y escritura segura.
-- ChangeHistory.py: copias locales y deshacer.
-- GitHubClone.py: validación y clonación limitada de repositorios GitHub.
-- Styles.qss: tema oscuro.
+Revisa [SECURITY.md](SECURITY.md) para las fuentes del arnés, los controles, las pruebas y sus límites. Se trata de validación en la aplicación, no de un sandbox de Windows ni de una auditoría independiente de seguridad.

@@ -3,18 +3,51 @@ from __future__ import annotations
 import sys
 
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QLockFile
+from PySide6.QtGui import QFontDatabase
+from pathlib import Path
+from PySide6.QtWidgets import QMessageBox
 
 from ChatWindow import ChatWindow
+from Workspace import Workspace, MODEL, save_json
+from LocalRuntime import LocalRuntime
 
 
 def main() -> int:
     app = QApplication(sys.argv)
+    font_path = Path("C:/Windows/Fonts/segoeui.ttf")
+    if font_path.exists():
+        QFontDatabase.addApplicationFont(str(font_path))
+    check = next((value.split("=", 1)[1] for value in sys.argv if value.startswith("--check-runtime=")), None)
+    if check:
+        save_json(Path(check), {"qtwidgets": True, "model": MODEL})
+        return 0
     app.setApplicationName("Qwen Local")
     app.setOrganizationName("QwenLocal")
     app.setOrganizationDomain("localhost")
-    window = ChatWindow()
+    try:
+        workspace = Workspace()
+        lock = QLockFile(str(workspace.root / "app.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(100):
+            QMessageBox.information(None, "Qwen Local", "Qwen Local ya está abierto desde esta instalación.")
+            return 0
+        window = ChatWindow()
+    except Exception as exc:
+        QMessageBox.critical(None, "Qwen Local", f"No se pudo abrir el almacenamiento local de la instalación. Elige una carpeta con permisos de escritura.\n\n{exc}")
+        return 1
+    if sys.platform == "win32":
+        import ctypes
+        enabled = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(int(window.winId()), 20, ctypes.byref(enabled), ctypes.sizeof(enabled))
     window.show()
-    return app.exec()
+    runtime = LocalRuntime()
+    try:
+        runtime.start()
+        return app.exec()
+    finally:
+        runtime.stop()
+        lock.unlock()
 
 
 if __name__ == "__main__":
