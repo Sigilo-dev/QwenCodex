@@ -4,7 +4,7 @@ A small, local Windows desktop app for working with project files through Qwen3.
 
 ## Install
 
-Run `QwenCodex-Setup-0.3.1.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
+Run `QwenCodex-Setup-0.3.2.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
 
 The optional second installer page can copy an existing local `OllamaRuntime` and `models` folder (about 9 GB on this machine). Nothing is downloaded during installation. Alternatively, install Ollama for Windows from [ollama.com/download/windows](https://ollama.com/download/windows), then run once:
 
@@ -22,7 +22,7 @@ Chat history, task notes, project memory, backups, and cloned repositories are k
 InstallFolder/
   QwenCodex.exe
   LocalWorkspace/
-    Projects/       # default destination for cloned repositories
+    Projects/       # default repository folder; change it in Edit > Settings
     Chats/          # conversations and per-chat Tasks/Task.md files
     Versions/       # local before/after copies and recovery journal
     workspace.json  # app settings and project memory
@@ -30,13 +30,14 @@ InstallFolder/
   models/           # optional model weights
 ```
 
-The installer preserves `LocalWorkspace` and the optional engine/model during updates and uninstall. You can back up that folder manually. The app needs write access to its installation folder. `LocalWorkspace`, build output, runtime, and model data are excluded from Git.
+The installer preserves `LocalWorkspace` and the optional engine/model during updates and uninstall. Chats and backups always stay under `LocalWorkspace`; the repository folder can be changed in Settings and is created if it does not exist. You can back up `LocalWorkspace` manually. The app needs write access to its installation folder. `LocalWorkspace`, build output, runtime, and model data are excluded from Git.
 
 Disposable repository indexes are stored separately in `%LOCALAPPDATA%\QwenCodex\Indexes`. Context settings provides Intelligence on/off, map budget, index rebuild/clear and an optional local LSP setting. Indexes may be shared across chats; conversations are never injected from other chats. Old user requirements are retained verbatim during context compaction, or the request stops explicitly if they cannot fit.
 
 ## Use
 
-- The sidebar contains **Chats**, **New Chat**, **Versions**, **Plan by blocks**, and **Context settings**. Right-click a chat to open or delete it.
+- The sidebar contains **Chats**, **New Chat**, **Versions**, **Plan by blocks**, and **Context settings**. Right-click a chat to open, rename, or delete it.
+- **Edit > Settings** controls light/dark appearance, highlight color, text size, and the default repository folder. Use **Open** to view that folder in Explorer. Changing it keeps chat history and backups in the app's private storage and leaves existing working folders where they are.
 - Choose a working folder from the conversation header. Use the plus button to attach text files or a folder. Absolute Windows paths pasted into a prompt are recognized. New paths are automatically authorized in Full access; other modes ask for task-specific permission and continue when granted.
 - The composer grows as you type. **Enter** sends; **Ctrl+Enter** inserts a line break. **Ctrl+N** starts a fresh chat. A new chat has no previous messages or model conversation context.
 - The Ollama dot is green when the configured model is ready, yellow when Ollama is reachable but the model is missing, and red when the local service is unavailable. Hover for the current status.
@@ -77,6 +78,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.3.1.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.3.2.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

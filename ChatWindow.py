@@ -102,10 +102,12 @@ TASK_RESPONSE_SCHEMA = {
 
 
 _ICON_CACHE: dict[tuple[str, str], QIcon] = {}
+_ICON_COLOR = "#c7c7c7"
 
 
-def line_icon(name: str, color="#c7c7c7") -> QIcon:
+def line_icon(name: str, color=None) -> QIcon:
     """Render a locally bundled Lucide SVG, recolored for the active UI state."""
+    color = color or _ICON_COLOR
     key = (name, color)
     if key in _ICON_CACHE:
         return _ICON_CACHE[key]
@@ -410,12 +412,49 @@ class Composer(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
-class SettingsDialog(QDialog):
+class FloatingDialog(QDialog):
+    """Frameless, rounded dialog surface shared by application popovers."""
+
+    def __init__(self, title: str, icon: str, parent=None, size: tuple[int, int] | None = None):
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("floatingAppDialog")
+        self.setWindowTitle(title)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        if size:
+            self.resize(*size)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        surface = QFrame(self)
+        surface.setObjectName("floatingDialogSurface")
+        outer.addWidget(surface)
+        surface_layout = QVBoxLayout(surface)
+        surface_layout.setContentsMargins(14, 10, 14, 14)
+        surface_layout.setSpacing(8)
+        header = QHBoxLayout()
+        icon_label = QLabel()
+        icon_label.setPixmap(line_icon(icon).pixmap(17, 17))
+        header.addWidget(icon_label)
+        title_label = QLabel(title)
+        title_label.setObjectName("floatingDialogTitle")
+        header.addWidget(title_label, 1)
+        close = QToolButton()
+        close.setObjectName("floatingDialogCloseButton")
+        close.setIcon(line_icon("x"))
+        close.setIconSize(QSize(17, 17))
+        close.setToolTip("Close")
+        close.clicked.connect(self.reject)
+        header.addWidget(close)
+        surface_layout.addLayout(header)
+        self.body_layout = QVBoxLayout()
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.setSpacing(9)
+        surface_layout.addLayout(self.body_layout, 1)
+
+
+class SettingsDialog(FloatingDialog):
     def __init__(self, model: str, turns: int, context_tokens: int, parent=None, chunk_tasks=True):
-        super().__init__(parent)
-        self.setWindowTitle("Context settings")
+        super().__init__("Context settings", "sliders-horizontal", parent, (410, 500))
         self.setMinimumWidth(380)
-        layout = QVBoxLayout(self)
         form = QFormLayout()
         self.turns_spin = QSpinBox()
         self.turns_spin.setRange(1, 30)
@@ -430,7 +469,7 @@ class SettingsDialog(QDialog):
         self.chunks_check = QCheckBox("Inventory functions before code tasks")
         self.chunks_check.setChecked(chunk_tasks)
         form.addRow(self.chunks_check)
-        layout.addLayout(form)
+        self.body_layout.addLayout(form)
         if parent is not None and hasattr(parent, "files"):
             self.repository_check = QCheckBox("Repository Intelligence")
             self.repository_check.setChecked(parent.files.repository_enabled)
@@ -444,7 +483,7 @@ class SettingsDialog(QDialog):
             form.addRow(self.lsp_check)
             self.index_status = QLabel("Index is refreshed incrementally when a task starts.")
             self.index_status.setWordWrap(True)
-            layout.addWidget(self.index_status)
+            self.body_layout.addWidget(self.index_status)
             row = QHBoxLayout()
             self.index_buttons = []
             for action in ("Rebuild Index", "Clear Index"):
@@ -452,13 +491,13 @@ class SettingsDialog(QDialog):
                 button.clicked.connect(lambda _checked=False, value=action: self._maintain_index(parent.files, value))
                 row.addWidget(button)
                 self.index_buttons.append(button)
-            layout.addLayout(row)
+            self.body_layout.addLayout(row)
         buttons = QDialogButtonBox(self)
         self.save_button = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         self.cancel_button = buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.body_layout.addWidget(buttons)
 
     def values(self):
         return MODEL, self.turns_spin.value(), self.context_spin.value(), self.chunks_check.isChecked()
@@ -484,6 +523,143 @@ class SettingsDialog(QDialog):
         super().done(result)
 
 
+class AppSettingsDialog(FloatingDialog):
+    ACCENTS = {
+        "Blue": "#6aa9ff",
+        "Purple": "#a78bfa",
+        "Green": "#50c878",
+        "Orange": "#e88632",
+        "Pink": "#ee6aa7",
+    }
+
+    def __init__(self, settings: dict, projects_dir: Path, parent=None):
+        super().__init__("Settings", "sliders-horizontal", parent, (500, 390))
+        self.setMinimumWidth(480)
+        form = QFormLayout()
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Dark", "dark")
+        self.theme_combo.addItem("Light", "light")
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(settings.get("theme", "dark"))))
+        form.addRow("Appearance", self.theme_combo)
+
+        self.accent_combo = QComboBox()
+        for name, color in self.ACCENTS.items():
+            self.accent_combo.addItem(name, color)
+        current_accent = settings.get("accent_color", self.ACCENTS["Blue"])
+        accent_index = self.accent_combo.findData(current_accent)
+        self.accent_combo.setCurrentIndex(max(0, accent_index))
+        form.addRow("Highlight color", self.accent_combo)
+
+        self.font_combo = QComboBox()
+        for label, points in (("Small", 9.5), ("Default", 10.5), ("Large", 11.5), ("Extra large", 12.5)):
+            self.font_combo.addItem(label, points)
+        try:
+            current_size = float(settings.get("font_size_pt", 10.5))
+        except (TypeError, ValueError):
+            current_size = 10.5
+        font_index = min(range(self.font_combo.count()), key=lambda i: abs(self.font_combo.itemData(i) - current_size))
+        self.font_combo.setCurrentIndex(font_index)
+        form.addRow("Text size", self.font_combo)
+        self.body_layout.addLayout(form)
+
+        self.projects_path = QLineEdit(str(projects_dir))
+        self.projects_path.setReadOnly(True)
+        self.projects_path.setToolTip(str(projects_dir))
+        choose = QPushButton("Choose…")
+        choose.clicked.connect(self._choose_projects_path)
+        open_folder = QPushButton("Open")
+        open_folder.clicked.connect(self._open_projects_path)
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.projects_path, 1)
+        path_row.addWidget(choose)
+        path_row.addWidget(open_folder)
+        self.body_layout.addWidget(QLabel("Default folder for repositories and new working folders"))
+        self.body_layout.addLayout(path_row)
+        hint = QLabel("Changing this affects new chats and clones. Existing chats and local backups stay in place.")
+        hint.setWordWrap(True)
+        hint.setObjectName("settingsHint")
+        self.body_layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.body_layout.addWidget(buttons)
+
+    def _choose_projects_path(self):
+        chosen = QFileDialog.getExistingDirectory(self, "Choose repository folder", self.projects_path.text())
+        if chosen:
+            self.projects_path.setText(str(Path(chosen).resolve()))
+            self.projects_path.setToolTip(self.projects_path.text())
+
+    def _open_projects_path(self):
+        path = Path(self.projects_path.text())
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if self.parent() and hasattr(self.parent(), "open_path"):
+                self.parent().open_path(str(path))
+        except OSError as exc:
+            QMessageBox.warning(self, "Folder unavailable", str(exc))
+
+    def values(self):
+        return {
+            "theme": self.theme_combo.currentData(),
+            "accent_color": self.accent_combo.currentData(),
+            "font_size_pt": float(self.font_combo.currentData()),
+            "projects_path": self.projects_path.text(),
+        }
+
+
+class RenameChatDialog(FloatingDialog):
+    def __init__(self, title: str, parent=None):
+        super().__init__("Rename chat", "square-pen", parent, (400, 150))
+        self.name_edit = QLineEdit(title)
+        self.name_edit.setMaxLength(100)
+        self.body_layout.addWidget(self.name_edit)
+        buttons = QDialogButtonBox(self)
+        self.save_button = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.body_layout.addWidget(buttons)
+        self.name_edit.selectAll()
+
+    def title(self):
+        return self.name_edit.text().strip()
+
+
+class CloneConfirmationDialog(FloatingDialog):
+    def __init__(self, count: int, root: Path, repository_lines: str, skipped_text: str, parent=None):
+        super().__init__("Confirm GitHub clones", "folder", parent, (560, 310))
+        message = QLabel(f"Clone {count} repository/repositories into:\n{root}")
+        message.setWordWrap(True)
+        self.body_layout.addWidget(message)
+        detail = QLabel(
+            "Review the URLs and destinations below. Only HTTPS GitHub repositories are cloned. "
+            "Commands written by Qwen and downloaded scripts will not run." + skipped_text
+        )
+        detail.setWordWrap(True)
+        self.body_layout.addWidget(detail)
+        self.show_details = QPushButton("Show repository destinations")
+        self.show_details.setCheckable(True)
+        self.body_layout.addWidget(self.show_details)
+        self.details = QPlainTextEdit("URL → destination\n\n" + repository_lines)
+        self.details.setReadOnly(True)
+        self.details.setVisible(False)
+        self.details.setMaximumHeight(150)
+        self.show_details.toggled.connect(self.details.setVisible)
+        self.body_layout.addWidget(self.details)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        clone = QPushButton("Clone")
+        clone.setDefault(True)
+        clone.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(clone)
+        self.body_layout.addLayout(row)
+
+
 class RepositoryMaintenanceWorker(QThread):
     progress = Signal(str)
 
@@ -502,48 +678,18 @@ class RepositoryMaintenanceWorker(QThread):
             self.progress.emit("Index unavailable: " + str(exc))
 
 
-class ProjectMemoryDialog(QDialog):
+class ProjectMemoryDialog(FloatingDialog):
     def __init__(self, memory: str, parent=None):
-        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
-        self.setObjectName("floatingMemoryDialog")
-        self.setWindowTitle("Project memory")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.resize(620, 400)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        surface = QFrame(self)
-        surface.setObjectName("floatingDialogSurface")
-        outer.addWidget(surface)
-
-        layout = QVBoxLayout(surface)
-        layout.setContentsMargins(16, 12, 16, 14)
-        layout.setSpacing(10)
-        header = QHBoxLayout()
-        icon = QLabel()
-        icon.setPixmap(line_icon("notebook-text").pixmap(17, 17))
-        header.addWidget(icon)
-        title = QLabel("Project memory")
-        title.setObjectName("floatingDialogTitle")
-        header.addWidget(title, 1)
-        close = QToolButton()
-        close.setObjectName("floatingDialogCloseButton")
-        close.setIcon(line_icon("x"))
-        close.setIconSize(QSize(17, 17))
-        close.setToolTip("Close")
-        close.clicked.connect(self.reject)
-        header.addWidget(close)
-        layout.addLayout(header)
-
+        super().__init__("Project memory", "notebook-text", parent, (620, 400))
         note = QLabel("Saved notes, up to 1,500 characters. Saving attaches them to this chat. New chats start without these notes.")
         note.setWordWrap(True)
-        layout.addWidget(note)
+        self.body_layout.addWidget(note)
         self.editor = QPlainTextEdit(memory)
-        layout.addWidget(self.editor, 1)
+        self.body_layout.addWidget(self.editor, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.body_layout.addWidget(buttons)
 
 
 class DiffHighlighter(QSyntaxHighlighter):
@@ -575,6 +721,7 @@ class DiffPreviewPanel(QFrame):
         layout.setContentsMargins(12, 10, 12, 10)
         self.toggle = QPushButton(f"Proposed changes · {len(plan.diffs)} paths")
         self.toggle.setIcon(line_icon("chevron-down"))
+        self.toggle.setProperty("iconName", "chevron-down")
         self.toggle.setObjectName("diffToggle")
         self.toggle.setCheckable(True)
         self.toggle.setChecked(True)
@@ -641,7 +788,9 @@ class DiffPreviewPanel(QFrame):
         self.body.setVisible(expanded)
         if expanded and not self._diff_loaded:
             self._show_diff()
-        self.toggle.setIcon(line_icon("chevron-down" if expanded else "chevron-right"))
+        icon = "chevron-down" if expanded else "chevron-right"
+        self.toggle.setProperty("iconName", icon)
+        self.toggle.setIcon(line_icon(icon))
         self._update_size()
 
     def showEvent(self, event):
@@ -659,6 +808,7 @@ class DiffPreviewPanel(QFrame):
         self.buttons.setEnabled(False)
         self.buttons.hide()
         self.toggle.setText(status)
+        self.toggle.setProperty("iconName", "chevron-down")
         self.toggle.setIcon(line_icon("chevron-down"))
         if collapse:
             self.toggle.setChecked(False)
@@ -845,6 +995,8 @@ class ChatWindow(QMainWindow):
         self.resize(1180, 820)
         self.setMinimumSize(920, 680)
         self.workspace = Workspace()
+        global _ICON_COLOR
+        _ICON_COLOR = "#606060" if self.workspace.state.get("settings", {}).get("theme") == "light" else "#c7c7c7"
         self.files = FileOperations([self.workspace.chats_dir, self.workspace.versions_dir, installation_dir() / "Instructions.md"])
         self.files.set_working_root(self.workspace.projects_dir)
         self.files.repository_enabled = bool(self.workspace.state.get("settings", {}).get("repository_intelligence", True))
@@ -894,7 +1046,12 @@ class ChatWindow(QMainWindow):
         self._activity_timer.setInterval(1000)
         self._activity_timer.timeout.connect(self._refresh_activity)
         self.composer_column.setFixedWidth(min(920, max(400, self.width() - 308)))
-        styles = self._load_styles()
+        settings = self.workspace.state.get("settings", {})
+        styles = self._load_styles(
+            settings.get("theme", "dark"),
+            settings.get("accent_color", AppSettingsDialog.ACCENTS["Blue"]),
+            settings.get("font_size_pt", 10.5),
+        )
         self.setStyleSheet(styles)
         app = QApplication.instance()
         if app:
@@ -967,6 +1124,7 @@ class ChatWindow(QMainWindow):
         nav.addLayout(brand_row)
         self.new_chat_button = QPushButton("New Chat")
         self.new_chat_button.setIcon(line_icon("square-pen"))
+        self.new_chat_button.setProperty("iconName", "square-pen")
         self.new_chat_button.setObjectName("newChatButton")
         self.new_chat_button.clicked.connect(self.new_chat)
         nav.addWidget(self.new_chat_button)
@@ -981,7 +1139,7 @@ class ChatWindow(QMainWindow):
         nav.addWidget(self.chats_list, 1)
         self.versions_button = self._sidebar_action("history", "Versions", "Local versions and recovery", self.show_versions)
         self.tasks_button = self._sidebar_action("list-checks", "Plan by blocks", "View the current task plan", self.show_task)
-        self.settings_button = self._sidebar_action("sliders-horizontal", "Context settings", "Configure conversation context", self.open_settings)
+        self.settings_button = self._sidebar_action("sliders-horizontal", "Context settings", "Configure conversation context", self.open_context_settings)
         nav.addWidget(self.versions_button)
         nav.addWidget(self.tasks_button)
         nav.addWidget(self.settings_button)
@@ -1006,6 +1164,7 @@ class ChatWindow(QMainWindow):
         self.folder_label.setObjectName("projectPathButton")
         self.folder_label.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.folder_label.setIcon(line_icon("folder"))
+        self.folder_label.setProperty("iconName", "folder")
         self.folder_label.clicked.connect(self.choose_folder)
         titles.addWidget(self.chat_title)
         titles.addWidget(self.folder_label)
@@ -1215,12 +1374,15 @@ class ChatWindow(QMainWindow):
         if not hasattr(self, "maximize_button"):
             return
         maximized = self.isMaximized()
-        self.maximize_button.setIcon(line_icon("copy" if maximized else "maximize"))
+        icon = "copy" if maximized else "maximize"
+        self.maximize_button.setProperty("iconName", icon)
+        self.maximize_button.setIcon(line_icon(icon))
         self.maximize_button.setToolTip("Restore" if maximized else "Maximize")
 
     def _sidebar_action(self, icon, text, tooltip, callback):
         button = QPushButton(text)
         button.setIcon(line_icon(icon))
+        button.setProperty("iconName", icon)
         button.setObjectName("sidebarAction")
         button.setToolTip(tooltip)
         button.clicked.connect(callback)
@@ -1386,6 +1548,7 @@ class ChatWindow(QMainWindow):
         button = QToolButton()
         button.setObjectName("iconButton")
         button.setIcon(line_icon(icon))
+        button.setProperty("iconName", icon)
         button.setIconSize(QSize(19, 19))
         button.setToolTip(tooltip)
         button.setAccessibleName(tooltip)
@@ -1422,12 +1585,35 @@ class ChatWindow(QMainWindow):
         chat_id = item.data(Qt.ItemDataRole.UserRole)
         menu = QMenu(self.chats_list)
         open_action = menu.addAction("Open chat")
+        rename_action = menu.addAction("Rename chat")
         delete_action = menu.addAction("Delete chat")
         action = menu.exec(self.chats_list.mapToGlobal(position))
         if action == open_action:
             self._load_chat(chat_id)
+        elif action == rename_action:
+            self._rename_chat(chat_id, item.text())
         elif action == delete_action:
             self._delete_chat(chat_id)
+
+    def _rename_chat(self, chat_id, current_title=""):
+        if self._busy():
+            return
+        if chat_id == self.chat.get("id"):
+            self._save_chat()
+            current_title = self.chat.get("title", current_title)
+        dialog = RenameChatDialog(current_title, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            renamed = self.workspace.rename_chat(chat_id, dialog.title())
+            if chat_id == self.chat.get("id"):
+                self.chat["title"] = renamed["title"]
+                self.chat["title_custom"] = True
+                self.chat_title.setText(renamed["title"])
+            self._navigation_cache[chat_id] = copy.deepcopy(renamed)
+            self._refresh_navigation()
+        except (OSError, ValueError, FileNotFoundError) as exc:
+            QMessageBox.warning(self, "Could not rename chat", str(exc))
 
     def _delete_chat(self, chat_id):
         if self._busy():
@@ -1491,8 +1677,9 @@ class ChatWindow(QMainWindow):
         self.chat["draft"] = self.composer.toPlainText()
         self._navigation_cache[self.chat["id"]] = copy.deepcopy(self.chat)
         if messages or self.chat["draft"]:
-            first = next((item["content"] for item in messages if item["role"] == "user"), "Draft")
-            self.chat["title"] = " ".join(first.split())[:60]
+            if not self.chat.get("title_custom", False):
+                first = next((item["content"] for item in messages if item["role"] == "user"), "Draft")
+                self.chat["title"] = " ".join(first.split())[:60]
             self.workspace.save_chat(self.chat)
             self.chat_title.setText(self.chat["title"])
             self._refresh_navigation()
@@ -1578,10 +1765,8 @@ class ChatWindow(QMainWindow):
             self._save_chat()
 
     def show_task(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Plan by blocks")
-        dialog.resize(880, 650)
-        layout = QVBoxLayout(dialog)
+        dialog = FloatingDialog("Plan by blocks", "list-checks", self, (880, 650))
+        layout = dialog.body_layout
         path = self.active_task.md_path if self.active_task else self.workspace.chats_dir / self.chat["id"] / "Tasks"
         label = QLabel(str(path))
         label.setWordWrap(True)
@@ -1696,10 +1881,8 @@ class ChatWindow(QMainWindow):
         worker.deleteLater()
 
     def show_versions(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Versions and recovery")
-        dialog.resize(820, 580)
-        layout = QVBoxLayout(dialog)
+        dialog = FloatingDialog("Versions and recovery", "history", self, (820, 580))
+        layout = dialog.body_layout
         layout.addWidget(QLabel("Backups for each operation. Undo checks that files have not changed."))
         entries = QListWidget()
         detail = QPlainTextEdit()
@@ -1782,11 +1965,51 @@ class ChatWindow(QMainWindow):
             self.send_prompt()
 
     @staticmethod
-    def _load_styles():
+    def _load_styles(theme="dark", accent="#6aa9ff", font_size_pt=10.5):
         try:
-            return Path(__file__).with_name("Styles.qss").read_text(encoding="utf-8")
+            styles = Path(__file__).with_name("Styles.qss").read_text(encoding="utf-8")
         except OSError:
             return ""
+        if theme == "light":
+            light_colors = {
+                "#171717": "#f5f5f5", "#101010": "#eeeeee", "#222": "#ffffff",
+                "#242424": "#e6e6e6", "#252525": "#ffffff", "#2c2c2c": "#f4f4f4",
+                "#292929": "#ededed", "#303030": "#e8e8e8", "#343434": "#dedede",
+                "#373737": "#e2e2e2", "#383838": "#d7d7d7", "#3a3a3a": "#d5d5d5",
+                "#3b3b3b": "#d2d2d2", "#414141": "#cccccc", "#424242": "#c8c8c8",
+                "#444": "#b5b5b5", "#484848": "#bdbdbd", "#525252": "#b9dcff",
+                "#555": "#aaaaaa", "#656565": "#777777", "#666": "#999999",
+                "#898989": "#666666", "#8e8e8e": "#666666", "#969696": "#666666",
+                "#999": "#666666", "#9b9b9b": "#555555", "#a2a2a2": "#555555",
+                "#a5a5a5": "#555555", "#a8a8a8": "#555555", "#b7b7b7": "#4a4a4a",
+                "#c5c5c5": "#444444", "#ececec": "#202020", "#ededed": "#202020",
+                "#f1f1f1": "#202020", "#e1e1e1": "#252525", "#e5e5e5": "#252525",
+                "#eee": "#202020", "#f2f2f2": "#202020", "#202020": "#fafafa",
+            }
+            styles = re.sub(
+                r"#[0-9a-fA-F]{3,8}\b",
+                lambda match: light_colors.get(match.group(0).lower(), match.group(0)),
+                styles,
+            )
+        try:
+            font_size = min(16.0, max(8.0, float(font_size_pt)))
+        except (TypeError, ValueError):
+            font_size = 10.5
+        factor = font_size / 10.5
+        styles = re.sub(
+            r"font-size:\s*(\d+(?:\.\d+)?)pt",
+            lambda match: f"font-size: {float(match.group(1)) * factor:.2f}pt",
+            styles,
+            flags=re.IGNORECASE,
+        )
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", accent or ""):
+            text_color = "#101010" if theme == "light" else "#101010"
+            styles += f"\nQListWidget::item:selected, QMenu::item:selected {{ background: {accent}; color: {text_color}; }}\n"
+            styles += f"QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}\n"
+            styles += f"QLineEdit, QPlainTextEdit {{ selection-background-color: {accent}; }}\n"
+        if theme == "light":
+            styles += "QFrame#floatingDialogSurface { background: #ffffff; } QPlainTextEdit { color: #202020; }\n"
+        return styles
 
     def _add_message(self, role: str, text="") -> MessageWidget:
         self.empty_state.hide()
@@ -2134,26 +2357,11 @@ class ChatWindow(QMainWindow):
             skipped_text = "\n\nSkipped because they already exist:\n" + "\n".join(
                 f"- {path}" for path in skipped
             )
-        confirmation = QMessageBox(self)
-        confirmation.setIcon(QMessageBox.Icon.Question)
-        confirmation.setWindowTitle("Confirm GitHub clones")
-        confirmation.setText(
-            f"Clone {len(pending)} repository/repositories into:\n{root}"
-        )
-        confirmation.setInformativeText(
-            "Review the URLs and destinations in Details. Only git clone with HTTPS GitHub URLs will run."
-            " Commands written by Qwen and downloaded scripts will not run."
-            f"{skipped_text}"
-        )
-        confirmation.setDetailedText(f"URL -> destino\n\n{repo_lines}")
-        confirmation.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        confirmation = CloneConfirmationDialog(len(pending), root, repo_lines, skipped_text, self)
         external = not root.is_relative_to(self.files.working_root or self.workspace.projects_dir)
         review = self.access_mode != "full" and (recorded or needs_approval(self.access_mode, external=external, clone=True))
-        answer = confirmation.exec() if review else QMessageBox.StandardButton.Yes
-        if answer != QMessageBox.StandardButton.Yes:
+        approved = confirmation.exec() == QDialog.DialogCode.Accepted if review else True
+        if not approved:
             if recorded:
                 self._finish_clone_notice(
                     "The proposal was canceled; no repositories were cloned.",
@@ -2543,7 +2751,7 @@ class ChatWindow(QMainWindow):
         label = self.history.last_label
         self.versions_button.setToolTip(f"Versions and recovery · Undo: {label}" if label else "Local versions and recovery")
 
-    def open_settings(self):
+    def open_context_settings(self):
         dialog = SettingsDialog(self.model, self.context_turns, self.context_tokens, self, chunk_tasks=self.chunk_tasks)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2554,6 +2762,43 @@ class ChatWindow(QMainWindow):
         self.workspace.state["settings"].update(repository_intelligence=self.files.repository_enabled, map_tokens=dialog.map_budget.value(), allow_lsp=dialog.lsp_check.isChecked())
         self.workspace.save()
         self._check_status()
+
+    def open_settings(self):
+        settings = self.workspace.state.setdefault("settings", {})
+        dialog = AppSettingsDialog(settings, self.workspace.projects_dir, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        old_projects = self.workspace.projects_dir
+        try:
+            new_projects = self.workspace.set_projects_dir(values["projects_path"])
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Folder unavailable", str(exc))
+            return
+        if self.files.working_root == old_projects:
+            self.files.working_root = new_projects
+            self.chat["project"] = str(new_projects)
+            self.project_granted = True
+            self._show_working_folder()
+        # Keep existing chat grants active; the new base path is used by future chats.
+        if not any(root == new_projects or new_projects.is_relative_to(root) for root in self.files.authorized_roots):
+            self.files.authorized_roots.append(new_projects)
+        settings.update(
+            theme=values["theme"], accent_color=values["accent_color"],
+            font_size_pt=values["font_size_pt"],
+        )
+        self.workspace.save()
+        styles = self._load_styles(values["theme"], values["accent_color"], values["font_size_pt"])
+        self.setStyleSheet(styles)
+        app = QApplication.instance()
+        if app:
+            app.setStyleSheet(styles)
+        global _ICON_COLOR
+        _ICON_COLOR = "#606060" if values["theme"] == "light" else "#c7c7c7"
+        for widget in self.findChildren(QWidget):
+            icon_name = widget.property("iconName")
+            if isinstance(icon_name, str) and icon_name:
+                widget.setIcon(line_icon(icon_name, _ICON_COLOR))
 
     def _check_status(self):
         if self.status_worker and self.status_worker.isRunning():

@@ -144,13 +144,14 @@ QPushButton#accessOption[accessMode="full"]:checked #accessOptionTitle { color: 
 QPushButton#accessOption[accessMode="full"]:checked #accessOptionDescription { color: #d4864b; }
 QPlainTextEdit { background: #202020; border: 1px solid #414141; border-radius: 8px; padding: 10px; selection-background-color: #525252; }
 QDialog, QMessageBox { background: #252525; border: 1px solid #3b3b3b; border-radius: 13px; }
-QDialog#floatingMemoryDialog { background: transparent; border: 0; }
+QDialog#floatingAppDialog { background: transparent; border: 0; }
 QFrame#floatingDialogSurface { background: #252525; border: 1px solid #424242; border-radius: 14px; }
 #floatingDialogTitle { color: #f1f1f1; font-weight: 600; }
 QToolButton#floatingDialogCloseButton { background: transparent; border: 0; border-radius: 7px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px; padding: 0; }
 QToolButton#floatingDialogCloseButton:hover { background: #3b3b3b; }
 QDialog QLabel, QMessageBox QLabel { color: #ededed; }
 QDialogButtonBox QPushButton, QMessageBox QPushButton { min-width: 78px; }
+#settingsHint { color: #a5a5a5; background: transparent; }
 QLabel { background: transparent; }
 QLineEdit, QSpinBox { background: #2c2c2c; border: 1px solid #484848; border-radius: 7px; padding: 7px; }
 QMenu { background: #222; border: 1px solid #3a3a3a; border-radius: 8px; padding: 5px; }

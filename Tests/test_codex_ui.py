@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
@@ -10,9 +13,14 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 import ChatWindow as ui
 from Workspace import MODEL, Workspace
 
+_APP = None
+
 
 def app_instance():
-    return QApplication.instance() or QApplication([])
+    global _APP
+    if _APP is None:
+        _APP = QApplication.instance() or QApplication([])
+    return _APP
 
 
 def test_composer_enter_sends_and_control_enter_adds_a_line():
@@ -61,10 +69,41 @@ def test_tooltips_and_project_memory_use_floating_dark_style():
     assert dialog.editor.toPlainText() == "Saved notes"
     styles = ui.ChatWindow._load_styles()
     assert "QToolTip {\n    color: #f1f1f1;\n    background-color: #303030;" in styles
-    assert "QDialog#floatingMemoryDialog { background: transparent; border: 0; }" in styles
+    assert "QDialog#floatingAppDialog { background: transparent; border: 0; }" in styles
     assert "QFrame#floatingDialogSurface { background: #252525; border: 1px solid #424242; border-radius: 14px; }" in styles
     assert "QListWidget::item { color: #f1f1f1;" in styles
     dialog.close()
+
+
+def test_floating_dialogs_share_surface_and_settings_separate_context_and_appearance(tmp_path):
+    app_instance()
+    memory = ui.ProjectMemoryDialog("notes")
+    context = ui.SettingsDialog(MODEL, 8, 8192)
+    appearance = ui.AppSettingsDialog({"theme": "light", "accent_color": "#a78bfa", "font_size_pt": 11.5}, tmp_path)
+    rename = ui.RenameChatDialog("Chat title")
+    for dialog in (memory, context, appearance, rename):
+        assert dialog.windowFlags() & Qt.WindowType.FramelessWindowHint
+        assert dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        assert dialog.findChild(ui.QFrame, "floatingDialogSurface") is not None
+    assert context.windowTitle() == "Context settings"
+    assert not hasattr(context, "theme_combo")
+    assert appearance.windowTitle() == "Settings"
+    assert appearance.theme_combo.currentData() == "light"
+    assert appearance.accent_combo.currentData() == "#a78bfa"
+    assert appearance.font_combo.currentData() == 11.5
+    assert Path(appearance.values()["projects_path"]) == tmp_path
+    assert rename.title() == "Chat title"
+    for dialog in (memory, context, appearance, rename):
+        dialog.close()
+
+
+def test_appearance_styles_apply_theme_accent_and_font_size():
+    dark = ui.ChatWindow._load_styles()
+    light = ui.ChatWindow._load_styles("light", "#a78bfa", 12.5)
+    assert "background: #171717;" in dark
+    assert "background: #f5f5f5;" in light
+    assert "QListWidget::item:selected, QMenu::item:selected { background: #a78bfa;" in light
+    assert "font-size: 12.50pt;" in light
 
 
 def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, monkeypatch):
@@ -109,6 +148,8 @@ def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, mon
     assert window.status_label.objectName() == "statusOnline"
     assert "ready" in window.status_label.toolTip()
     window.close()
+    window.deleteLater()
+    app_instance().processEvents()
 
 
 def test_right_click_delete_removes_chat_and_task_notes(tmp_path, monkeypatch):
@@ -133,6 +174,8 @@ def test_right_click_delete_removes_chat_and_task_notes(tmp_path, monkeypatch):
     assert window.chat["id"] != chat["id"]
     assert not window.conversation
     window.close()
+    window.deleteLater()
+    app_instance().processEvents()
 
 
 def test_workspace_delete_rejects_invalid_chat_id(tmp_path):
@@ -143,3 +186,90 @@ def test_workspace_delete_rejects_invalid_chat_id(tmp_path):
         assert "Invalid chat identifier" in str(exc)
     else:
         raise AssertionError("An invalid chat id must be rejected")
+
+
+def test_workspace_repository_path_and_chat_rename_survive_restart(tmp_path):
+    root = tmp_path / "Install" / "LocalWorkspace"
+    store = Workspace(root)
+    chat = store.new_chat(str(store.projects_dir))
+    chat["messages"] = [{"role": "user", "content": "original task"}]
+    store.save_chat(chat)
+    chats_root, versions_root = store.chats_dir, store.versions_dir
+    new_projects = tmp_path / "Repos with spaces"
+
+    store.set_projects_dir(new_projects)
+    store.rename_chat(chat["id"], "Renamed repository chat")
+    reopened = Workspace(root)
+
+    assert reopened.projects_dir == new_projects.resolve()
+    assert reopened.chats_dir == chats_root and reopened.versions_dir == versions_root
+    saved = reopened.load_chat(chat["id"])
+    assert saved["title"] == "Renamed repository chat"
+    assert saved["title_custom"] is True
+    assert reopened.state["last_chat"] == chat["id"]
+
+
+def test_workspace_rejects_private_chat_or_backup_path_for_repository_storage(tmp_path):
+    store = Workspace(tmp_path / "LocalWorkspace")
+    try:
+        store.set_projects_dir(store.chats_dir)
+    except ValueError as exc:
+        assert "private chat or version" in str(exc)
+    else:
+        raise AssertionError("Repository clones must not be stored with private chats")
+
+
+def test_app_settings_apply_theme_accent_text_and_default_repository_path(tmp_path, monkeypatch):
+    app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    target = tmp_path / "User Repositories"
+
+    def accept_settings(dialog):
+        dialog.theme_combo.setCurrentIndex(dialog.theme_combo.findData("light"))
+        dialog.accent_combo.setCurrentIndex(dialog.accent_combo.findData("#a78bfa"))
+        dialog.font_combo.setCurrentIndex(dialog.font_combo.findData(12.5))
+        dialog.projects_path.setText(str(target))
+        return ui.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ui.AppSettingsDialog, "exec", accept_settings)
+    window = ui.ChatWindow()
+    old_default = store.projects_dir
+    window.open_settings()
+
+    assert store.projects_dir == target.resolve()
+    assert window.files.working_root == target.resolve()
+    assert window.chat["project"] == str(target.resolve())
+    assert store.state["settings"]["theme"] == "light"
+    assert store.state["settings"]["accent_color"] == "#a78bfa"
+    assert store.state["settings"]["font_size_pt"] == 12.5
+    assert old_default.exists()
+    assert "background: #f5f5f5;" in QApplication.instance().styleSheet()
+    window.close()
+    window.deleteLater()
+    app_instance().processEvents()
+
+
+def test_autosave_does_not_replace_a_custom_chat_title(tmp_path, monkeypatch):
+    app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    chat = store.new_chat(str(store.projects_dir))
+    chat["messages"] = [{"role": "user", "content": "The generated task title"}]
+    store.save_chat(chat)
+    store.rename_chat(chat["id"], "My chosen name")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    def accept_rename(dialog):
+        dialog.name_edit.setText("My chosen name")
+        return ui.QDialog.DialogCode.Accepted
+    monkeypatch.setattr(ui.RenameChatDialog, "exec", accept_rename)
+    window = ui.ChatWindow()
+    window._load_chat(chat["id"])
+    window._rename_chat(chat["id"], "Generated task title")
+    window._save_chat()
+    assert store.load_chat(chat["id"])["title"] == "My chosen name"
+    assert window.chat_title.text() == "My chosen name"
+    window.close()
+    window.deleteLater()
+    app_instance().processEvents()

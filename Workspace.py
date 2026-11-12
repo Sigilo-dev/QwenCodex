@@ -31,7 +31,11 @@ class Workspace:
 
     def __init__(self, root: Path | None = None):
         self.root = root or installation_dir() / "LocalWorkspace"
-        self.projects_dir = self.root / "Projects"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.root / "workspace.json"
+        self.state = self.read_json(self.state_path, {"projects": [], "settings": {}})
+        configured_projects = self.state.get("settings", {}).get("projects_path", "")
+        self.projects_dir = self._projects_path(configured_projects) if configured_projects else self.root / "Projects"
         self.chats_dir = self.root / "Chats"
         self.versions_dir = self.root / "Versions"
         for directory in (self.root, self.projects_dir, self.chats_dir, self.versions_dir):
@@ -39,8 +43,31 @@ class Workspace:
         legacy = installation_dir() / "data"
         if root is None and (legacy / "history.json").exists() and not (self.versions_dir / "history.json").exists():
             shutil.copytree(legacy, self.versions_dir, dirs_exist_ok=True)
-        self.state_path = self.root / "workspace.json"
-        self.state = self.read_json(self.state_path, {"projects": [], "settings": {}})
+
+    def _projects_path(self, value: str | Path) -> Path:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("The repository storage folder must be an absolute path.")
+        folder = path.resolve()
+        app_data = self.root.resolve()
+        # Keep this comparison lexical so a Projects junction/symlink resolving into
+        # Chats or Versions cannot bypass the private-data boundary.
+        default_projects = app_data / "Projects"
+        if folder.is_relative_to(app_data) and not folder.is_relative_to(default_projects):
+            raise ValueError("Repository storage cannot be placed inside private chat or version data.")
+        return folder
+
+    def set_projects_dir(self, path: str | Path) -> Path:
+        """Choose the default folder for working projects and repository clones.
+
+        Chat history and recovery data remain under ``self.root``.
+        """
+        folder = self._projects_path(path)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.projects_dir = folder
+        self.state.setdefault("settings", {})["projects_path"] = str(folder)
+        self.save()
+        return folder
 
     @staticmethod
     def read_json(path: Path, default: dict) -> dict:
@@ -66,7 +93,28 @@ class Workspace:
 
     def new_chat(self, project: str = "") -> dict:
         return {"id": uuid.uuid4().hex, "title": "New Chat", "project": project,
-                "messages": [], "draft": "", "updated_at": "", "memory": "", "use_memory": False}
+                "title_custom": False, "messages": [], "draft": "", "updated_at": "", "memory": "", "use_memory": False}
+
+    def rename_chat(self, chat_id: str, title: str) -> dict:
+        if not isinstance(chat_id, str) or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):
+            raise ValueError("Invalid chat identifier.")
+        value = " ".join(str(title).split())
+        if not value or len(value) > 100:
+            raise ValueError("Chat names must contain 1 to 100 characters.")
+        chat = self.load_chat(chat_id)
+        if not chat:
+            raise FileNotFoundError("This chat no longer exists.")
+        chat["title"] = value
+        chat["title_custom"] = True
+        last_chat = self.state.get("last_chat")
+        self.save_chat(chat)
+        if last_chat != chat_id:
+            if last_chat:
+                self.state["last_chat"] = last_chat
+            else:
+                self.state.pop("last_chat", None)
+            self.save()
+        return chat
 
     def save_chat(self, chat: dict):
         chat_id = chat.get("id", "")
