@@ -50,13 +50,15 @@ En esta copia local, el entorno .venv, OllamaRuntime y el modelo quedan en E:\Qw
 - Escribe preguntas o instrucciones. La aplicación busca primero archivos por nombre y contenido y manda al modelo fragmentos relevantes, dentro del límite de contexto configurado.
 - Las modificaciones se presentan en una vista previa unificada. **Aplicar cambios** es la única acción que escribe en los archivos.
 - **Deshacer** revierte la última operación aplicada. El historial sobrevive al reinicio.
-- Para clonar, escribe en el chat la URL HTTPS de GitHub y una carpeta de destino existente, por ejemplo: `Clona https://github.com/owner/repo.git en E:\Repos`. La app valida cada enlace, muestra una confirmación y clona en una subcarpeta nueva con el nombre del repositorio.
-- Si la cuenta de GitHub ya está configurada en Git Credential Manager, Git la utiliza para repositorios privados. La app no pide ni guarda credenciales.
+- Para clonar, indica los nombres de los repositorios o pega sus URLs HTTPS de GitHub. Incluye una carpeta de destino, por ejemplo: `Clona estos repositorios en E:\Repos`. Si ya elegiste una carpeta con **Elegir carpeta**, también se puede usar como destino.
+- Cuando escribes nombres, Qwen propone una lista JSON de URLs. La app enseña cada URL y su ruta destino en **Detalles** y requiere confirmación; si la propuesta no es correcta, cancela y pega las URLs correctas.
+- También puedes pegar una lista de comandos antigua: la app toma únicamente URLs válidas de GitHub y la carpeta destino. Nunca ejecuta el texto del comando pegado.
 
 ## Protección y límites
 
 - Qwen propone operaciones JSON; Python valida rutas, coincidencias, contexto y estado de los archivos antes de presentar el diff.
-- La app nunca ejecuta código generado ni comandos arbitrarios. Su única excepción es `git clone` con URL HTTPS de `github.com`, después de la confirmación del usuario; desactiva hooks y la descarga automática de Git LFS. Los repos se descargan en staging y solo pasan a destino si todo el lote termina bien.
+- La app nunca ejecuta código generado ni comandos arbitrarios. Su única excepción es una invocación fija de `git clone` con URL HTTPS de `github.com`, después de mostrar el destino exacto y recibir confirmación. No ejecuta `git config --global` ni usa la configuración global o del sistema de Git; por eso la clonación está pensada para repositorios públicos y no usa credenciales privadas. Desactiva hooks, filtros externos, protocolos locales y la descarga automática de Git LFS.
+- Cada repositorio se clona primero en una carpeta temporal y solo se mueve al destino cuando termina bien. Un fallo no borra los repositorios que sí se descargaron. Los destinos que ya existen se omiten sin sobrescribirlos. Se activa `core.longpaths` solo para esa invocación de Git, sin cambiar la configuración global.
 - Solo se leen los tipos de texto y código enumerados en FileOperations.py. Se omiten .git, node_modules, .venv, dist y build, además de archivos binarios.
 - Los enlaces simbólicos a rutas fuera de las carpetas autorizadas no se siguen.
 - Si un archivo cambia tras preparar la vista previa, la aplicación rechaza el plan.

@@ -25,8 +25,10 @@ from FileOperations import FileAccessError, FileOperations, PreparedChanges, par
 from GitHubClone import (
     GitHubCloneError,
     GitHubCloneWorker,
+    GitHubCloneProposalWorker,
     extract_destination_folder,
     extract_github_repositories,
+    parse_clone_proposal,
 )
 from OllamaClient import OllamaClient, OllamaStatusWorker
 
@@ -122,17 +124,46 @@ class MarkdownBrowser(QTextBrowser):
 
     @classmethod
     def make_markdown_paths_clickable(cls, text: str) -> str:
-        paths = re.compile(
-            r"(?i)\x60([A-Z]:[\\/][^\x60\r\n]+)\x60|"
-            r"\b([A-Z]:[\\/][^\s<>\x60\]\)}]+)"
-        )
-        def replace(match):
-            value = (match.group(1) or match.group(2)).strip()
-            if match.group(1):
-                return cls.path_link(value)
-            value = value.rstrip(".,;:!?")
-            return cls.path_link(value) + match.group(0)[len(match.group(0).rstrip(".,;:!?")):]
-        return paths.sub(replace, text)
+        output = []
+        fence = None
+        for line in text.splitlines(keepends=True):
+            fence_match = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+            if fence_match:
+                marker = fence_match.group(1)[0]
+                fence = None if fence == marker else (marker if fence is None else fence)
+                output.append(line)
+                continue
+            if fence or re.search(r"(?i)\bgit\s+(?:clone|config)\b", line):
+                output.append(line)
+                continue
+
+            protected = []
+            def reserve_link(value: str) -> str:
+                protected.append(value)
+                return f"\x00LINK{len(protected) - 1}\x00"
+
+            def hold_link(match):
+                return reserve_link(match.group(0))
+
+            line = re.sub(r"\[[^\]\r\n]*\]\([^\)\r\n]*\)", hold_link, line)
+
+            def inline_path(match):
+                value = match.group(1).strip()
+                return reserve_link(cls.path_link(value))
+
+            line = re.sub(r"(?<!`)`([A-Z]:[\\/][^`\r\n]+?)`(?!`)", inline_path, line, flags=re.I)
+
+            bare_path = re.compile(r"(?i)(?<![A-Za-z0-9_])([A-Z]:[\\/][^\s<>`\]\)}]+)")
+            def bare_link(match):
+                raw = match.group(1)
+                value = raw.rstrip(".,;:!?")
+                return cls.path_link(value) + raw[len(value):]
+
+            line = bare_path.sub(bare_link, line)
+            for index, link in enumerate(protected):
+                line = line.replace(f"\x00LINK{index}\x00", link)
+            output.append(line)
+        return "".join(output)
 
     def set_message(self, markdown: str):
         self.setMarkdown(self.make_markdown_paths_clickable(markdown))
@@ -379,9 +410,12 @@ class ChatWindow(QMainWindow):
         self.conversation: list[dict[str, str]] = []
         self.worker: ProjectTaskWorker | None = None
         self.clone_worker: GitHubCloneWorker | None = None
+        self.clone_plan_worker: GitHubCloneProposalWorker | None = None
         self.status_worker: OllamaStatusWorker | None = None
         self.current_message: MessageWidget | None = None
         self.clone_message: MessageWidget | None = None
+        self.clone_root: Path | None = None
+        self.clone_skipped: list[str] = []
         self.last_prompt = ""
         self._stream_buffer = ""
         self._build_ui()
@@ -533,7 +567,8 @@ class ChatWindow(QMainWindow):
 
     def new_chat(self):
         if ((self.worker and self.worker.isRunning())
-                or (self.clone_worker and self.clone_worker.isRunning())):
+                or (self.clone_worker and self.clone_worker.isRunning())
+                or (self.clone_plan_worker and self.clone_plan_worker.isRunning())):
             return
         self.conversation.clear()
         for index in reversed(range(self.message_layout.count())):
@@ -600,7 +635,8 @@ class ChatWindow(QMainWindow):
 
     def send_prompt(self):
         if ((self.worker and self.worker.isRunning())
-                or (self.clone_worker and self.clone_worker.isRunning())):
+                or (self.clone_worker and self.clone_worker.isRunning())
+                or (self.clone_plan_worker and self.clone_plan_worker.isRunning())):
             return
         prompt = self.composer.toPlainText().strip()
         if not prompt:
@@ -611,7 +647,7 @@ class ChatWindow(QMainWindow):
                 "La instrucción supera el espacio disponible para el contexto actual. Reduce el prompt o aumenta el contexto en Configuración.",
             )
             return
-        if re.search(r"(?i)\b(?:clonar|clona|clonen|clone|cloning|git\s+clone)\b", prompt):
+        if re.search(r"(?i)\b(?:clon\w*|clone|cloning|git\s+clone)\b", prompt):
             self._start_clone_request(prompt)
             return
         paths = parse_prompt_paths(prompt)
@@ -634,26 +670,15 @@ class ChatWindow(QMainWindow):
     def _start_clone_request(self, prompt: str):
         try:
             repositories = extract_github_repositories(prompt)
-            if not repositories:
-                raise GitHubCloneError(
-                    "Incluye una URL HTTPS explícita como `https://github.com/owner/repo` para cada repositorio."
-                )
             root = extract_destination_folder(prompt)
+            if root is None and not parse_prompt_paths(prompt):
+                root = self.files.working_root
             if root is None:
                 raise GitHubCloneError(
-                    "Indica una carpeta destino de Windows que ya exista, por ejemplo `E:\\Repos`."
+                    "Indica una carpeta destino de Windows que ya exista, por ejemplo `E:\\Washer Repos`."
                 )
             if root.is_symlink() or not root.is_dir():
                 raise GitHubCloneError("La carpeta destino no existe o es un enlace simbólico.")
-            destinations = [root / repository.name for repository in repositories]
-            normalized = [str(path).casefold() for path in destinations]
-            if len(set(normalized)) != len(normalized):
-                raise GitHubCloneError("La lista tiene repositorios con el mismo nombre de carpeta.")
-            existing = [path for path in destinations if path.exists() or path.is_symlink()]
-            if existing:
-                raise GitHubCloneError(
-                    "No sobrescribí destinos existentes:\n" + "\n".join(str(path) for path in existing)
-                )
         except (GitHubCloneError, OSError) as exc:
             self.last_prompt = prompt
             self._add_message("user", prompt)
@@ -662,34 +687,140 @@ class ChatWindow(QMainWindow):
             self.composer.clear()
             return
 
-        repo_lines = "\n".join(
-            f"- {repository.url}\n  -> {root / repository.name}"
-            for repository in repositories
-        )
-        answer = QMessageBox.question(
-            self,
-            "Confirmar clonación de GitHub",
-            f"Se descargarán {len(repositories)} repositorio(s) dentro de:\n\n{root}\n\n"
-            f"{repo_lines}\n\nNo se ejecutarán scripts ni comandos de los repositorios. ¿Continuar?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        if repositories:
+            try:
+                self._confirm_clone_request(prompt, root, repositories, recorded=False)
+            except (GitHubCloneError, OSError) as exc:
+                self.last_prompt = prompt
+                self._add_message("user", prompt)
+                self._add_message("assistant", f"**Clonación no iniciada**\n\n{exc}")
             return
 
+        # If the user gave repository names instead of URLs, ask local Qwen only
+        # for a structured URL list. It cannot choose paths or supply commands.
         self.last_prompt = prompt
+        self.clone_root = root
         self._add_message("user", prompt)
         self.clone_message = self._add_message(
-            "assistant", f"Clonando {len(repositories)} repositorio(s) en `{root}`…"
+            "assistant", "Preparando una lista de URLs de GitHub a partir de tu instrucción…"
         )
         self.composer.clear()
         self._set_processing(True)
-        self.clone_worker = GitHubCloneWorker(root, repositories, self)
+        self.clone_plan_worker = GitHubCloneProposalWorker(
+            self.client, prompt, self.model, self.context_tokens, self
+        )
+        self.clone_plan_worker.completed.connect(self._clone_proposal_ready)
+        self.clone_plan_worker.failed.connect(self._clone_proposal_failed)
+        self.clone_plan_worker.finished.connect(self._clone_plan_worker_finished)
+        self.clone_plan_worker.start()
+
+    def _clone_proposal_ready(self, result: dict):
+        try:
+            repositories = parse_clone_proposal(result)
+            if not repositories:
+                raise GitHubCloneError(
+                    "Qwen no pudo identificar URLs con suficiente certeza. Pega enlaces `https://github.com/owner/repo` en la instrucción."
+                )
+            if not self.clone_root or not self.clone_root.is_dir():
+                raise GitHubCloneError("La carpeta destino dejó de estar disponible.")
+            self._confirm_clone_request(
+                self.last_prompt, self.clone_root, repositories, recorded=True
+            )
+        except (GitHubCloneError, OSError) as exc:
+            self._finish_clone_notice(
+                "**Clonación no iniciada**\n\n" + str(exc),
+                "No se inició la clonación: " + str(exc),
+            )
+
+    def _clone_proposal_failed(self, error: str):
+        self._finish_clone_notice(
+            "**No pude preparar la lista de repositorios**\n\n"
+            f"{error}\n\nPuedes pegar directamente las URLs HTTPS de GitHub.",
+            "No se pudo preparar la lista de repositorios.",
+        )
+
+    def _confirm_clone_request(self, prompt: str, root: Path,
+                               repositories: list, recorded: bool):
+        destinations = [root / repository.name for repository in repositories]
+        normalized = [str(path).casefold() for path in destinations]
+        if len(set(normalized)) != len(normalized):
+            raise GitHubCloneError("La lista tiene repositorios con el mismo nombre de carpeta.")
+        pending, skipped = [], []
+        for repository, destination in zip(repositories, destinations):
+            if destination.exists() or destination.is_symlink():
+                skipped.append(str(destination))
+            else:
+                pending.append(repository)
+
+        if not pending:
+            lines = "\n".join(f"- `{path}`" for path in skipped)
+            message = "**No hacía falta clonar**\n\nTodos estos destinos ya existen; no sobrescribí nada.\n\n" + lines
+            if not recorded:
+                self.last_prompt = prompt
+                self._add_message("user", prompt)
+                self._add_message("assistant", message)
+                self.clone_message = None
+                self.composer.clear()
+                self._remember("Todos los destinos ya existían; no se sobrescribió ninguno.")
+            else:
+                self._finish_clone_notice(message, "Todos los destinos ya existían.")
+            return
+
+        repo_lines = "\n".join(
+            f"- {repository.url}\n  -> {root / repository.name}"
+            for repository in pending
+        )
+        skipped_text = ""
+        if skipped:
+            skipped_text = "\n\nSe omitirán porque ya existen:\n" + "\n".join(
+                f"- {path}" for path in skipped
+            )
+        confirmation = QMessageBox(self)
+        confirmation.setIcon(QMessageBox.Icon.Question)
+        confirmation.setWindowTitle("Confirmar clonación de GitHub")
+        confirmation.setText(
+            f"Se clonarán {len(pending)} repositorio(s) en:\n{root}"
+        )
+        confirmation.setInformativeText(
+            "Revisa las URLs y destinos en Detalles. Solo se ejecutará git clone con URLs HTTPS de GitHub."
+            " Los comandos escritos por Qwen y los scripts descargados no se ejecutarán."
+            f"{skipped_text}"
+        )
+        confirmation.setDetailedText(f"URL -> destino\n\n{repo_lines}")
+        confirmation.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+        answer = confirmation.exec()
+        if answer != QMessageBox.StandardButton.Yes:
+            if recorded:
+                self._finish_clone_notice(
+                    "La propuesta se canceló; no se clonó ningún repositorio.",
+                    "La clonación se canceló.",
+                )
+            return
+
+        if not recorded:
+            self.last_prompt = prompt
+            self._add_message("user", prompt)
+            self.clone_message = self._add_message("assistant", "Preparando la clonación…")
+            self.composer.clear()
+            self._set_processing(True)
+        self.clone_skipped = skipped
+        self.clone_root = root
+        self.clone_worker = GitHubCloneWorker(root, pending, self)
         self.clone_worker.progress.connect(self._clone_progress)
-        self.clone_worker.completed.connect(self._clone_completed)
-        self.clone_worker.failed.connect(self._clone_failed)
+        self.clone_worker.finished_cloning.connect(self._clone_finished)
         self.clone_worker.finished.connect(self._clone_worker_finished)
         self.clone_worker.start()
+
+    def _finish_clone_notice(self, visible: str, remembered: str):
+        if self.clone_message:
+            self.clone_message.set_text(visible)
+        else:
+            self.clone_message = self._add_message("assistant", visible)
+        self._remember(remembered)
+        self._scroll_to_bottom()
 
     def _set_processing(self, active: bool):
         self.composer.setEnabled(not active)
@@ -704,31 +835,49 @@ class ChatWindow(QMainWindow):
             self.clone_message.set_text(f"{text}\n\nNo se ejecutan los archivos descargados.")
             self._scroll_to_bottom()
 
-    def _clone_completed(self, paths: list[str]):
-        summary = (
-            "**Clonación completada**\n\n"
-            f"- {len(paths)} repositorio(s) clonados.\n"
-            "- No se ejecutaron scripts ni comandos de los repositorios.\n\n"
-            + "\n".join(f"- `{path}`" for path in paths)
-        )
+    def _clone_finished(self, successes: list[str], errors: list[str]):
+        lines = [f"- {len(successes)} repositorio(s) clonados."]
+        if self.clone_skipped:
+            lines.append(f"- {len(self.clone_skipped)} destino(s) existente(s), omitido(s) sin sobrescribir.")
+        if errors:
+            lines.append(f"- {len(errors)} error(es):")
+        if successes:
+            lines.extend(["", "**Clonados**", *[f"- `{path}`" for path in successes]])
+        if self.clone_skipped:
+            lines.extend(["", "**Omitidos**", *[f"- `{path}`" for path in self.clone_skipped]])
+        if errors:
+            lines.extend(["", "**Errores**", *[f"- {error}" for error in errors]])
+        lines.extend(["", "No se ejecutaron comandos de los repositorios."])
+        if successes and not errors:
+            heading = "Clonación completada"
+        elif successes:
+            heading = "Clonación parcial"
+        else:
+            heading = "No se clonaron repositorios"
+        summary = f"**{heading}**\n\n" + "\n".join(lines)
         if self.clone_message:
             self.clone_message.set_text(summary)
-        self._remember("Clonación completada: " + ", ".join(paths))
+        remembered = f"{len(successes)} clonados, {len(self.clone_skipped)} omitidos, {len(errors)} errores."
+        self._remember(remembered)
         self._scroll_to_bottom()
 
-    def _clone_failed(self, error: str):
-        if self.clone_message:
-            self.clone_message.set_text(
-                "**Clonación no completada**\n\n"
-                f"{error}\n\nNo se ejecutaron comandos del repositorio."
-            )
-        self._remember("La clonación no se completó: " + error)
-        self._scroll_to_bottom()
+    def _clone_plan_worker_finished(self):
+        self.clone_plan_worker = None
+        self._finish_clone_workers_if_idle()
 
     def _clone_worker_finished(self):
         self.clone_worker = None
+        self._finish_clone_workers_if_idle()
+
+    def _finish_clone_workers_if_idle(self):
+        if ((self.clone_plan_worker and self.clone_plan_worker.isRunning())
+                or (self.clone_worker and self.clone_worker.isRunning())):
+            return
         self.clone_message = None
+        self.clone_root = None
+        self.clone_skipped = []
         self._set_processing(False)
+        self.composer.setFocus()
         self._refresh_undo()
 
     def _bounded_history(self) -> list[dict[str, str]]:
@@ -890,7 +1039,9 @@ class ChatWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent):
         active = (self.worker and self.worker.isRunning()) or (
             self.status_worker and self.status_worker.isRunning()
-        ) or (self.clone_worker and self.clone_worker.isRunning())
+        ) or (self.clone_worker and self.clone_worker.isRunning()) or (
+            self.clone_plan_worker and self.clone_plan_worker.isRunning()
+        )
         if active:
             QMessageBox.information(
                 self, "Solicitud en curso",

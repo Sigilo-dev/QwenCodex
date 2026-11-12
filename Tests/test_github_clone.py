@@ -1,4 +1,5 @@
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -9,6 +10,7 @@ from GitHubClone import (
     GitHubRepository,
     extract_destination_folder,
     extract_github_repositories,
+    parse_clone_proposal,
     validate_github_url,
 )
 
@@ -34,10 +36,50 @@ def test_extracts_deduplicated_github_links_from_prompt():
     "https://user@github.com/owner/repo",
     "https://github.com/owner/repo/tree/main",
     "https://github.com/owner/repo?download=1",
+    "https://github.com/owner/CON",
 ])
 def test_rejects_urls_outside_the_github_clone_allowlist(url):
     with pytest.raises(GitHubCloneError):
         validate_github_url(url)
+
+
+def test_parses_structured_qwen_repository_proposal_and_deduplicates():
+    repositories = parse_clone_proposal({
+        "repositories": [
+            {"url": "https://github.com/example/one"},
+            {"url": "https://github.com/example/two.git"},
+            {"url": "https://github.com/example/one.git"},
+        ],
+        "note": "No se ejecutan comandos.",
+    })
+    assert [item.url for item in repositories] == [
+        "https://github.com/example/one.git",
+        "https://github.com/example/two.git",
+    ]
+
+
+def test_parses_only_github_urls_from_an_old_command_response():
+    result = {
+        "message": (
+            "git config --global core.longpaths true\n"
+            "git clone https://github.com/example/repo E:\\Repos\\repo\n"
+        )
+    }
+    repositories = parse_clone_proposal(result)
+    assert repositories == [GitHubRepository("https://github.com/example/repo.git", "repo")]
+
+
+def test_rejects_unsafe_url_in_qwen_proposal():
+    with pytest.raises(GitHubCloneError):
+        parse_clone_proposal({"repositories": [{"url": "https://example.com/owner/repo"}]})
+
+
+def test_proposal_is_limited_to_twenty_unique_repositories():
+    too_many = {"repositories": [
+        {"url": f"https://github.com/example/repo-{index}"} for index in range(21)
+    ]}
+    with pytest.raises(GitHubCloneError, match="20"):
+        parse_clone_proposal(too_many)
 
 
 def test_extracts_existing_destination_folder_from_clone_prompt(tmp_path):
@@ -47,11 +89,35 @@ def test_extracts_existing_destination_folder_from_clone_prompt(tmp_path):
     assert extract_destination_folder(prompt) == root.resolve()
 
 
-def test_clone_worker_runs_only_fixed_clone_and_commits_to_new_folder(tmp_path, monkeypatch):
+def test_recovers_root_from_old_malformed_path_link_with_spaces(tmp_path):
+    root = tmp_path / "Washer Repos"
+    root.mkdir()
+    destination = root / "pretext"
+    prefix, suffix = str(destination).rsplit(" ", 1)
+    encoded_prefix = quote(prefix, safe="")
+    prompt = (
+        "Clona estas librerías:\n"
+        "git clone [https://github.com/example/pretext](https://github.com/example/pretext) "
+        f"[{prefix}](qwenlocal://open?path={encoded_prefix}) {suffix}"
+    )
+    assert extract_destination_folder(prompt) == root.resolve()
+
+
+def test_recovers_root_from_bare_clone_command_destination_with_spaces(tmp_path):
+    root = tmp_path / "Washer Repos"
+    root.mkdir()
+    prompt = f"git clone https://github.com/example/pretext {root / 'pretext'}"
+    assert extract_destination_folder(prompt) == root.resolve()
+
+
+def test_clone_worker_runs_only_fixed_github_clone_and_commits_to_new_folder(tmp_path, monkeypatch):
     root = tmp_path / "repos"
     root.mkdir()
     calls = []
     monkeypatch.setattr(GitHubClone.shutil, "which", lambda _: "C:/Git/git.exe")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "url.file://evil/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
 
     class FakeProcess:
         stdout = iter(["Cloning into repo...\n"])
@@ -61,33 +127,46 @@ def test_clone_worker_runs_only_fixed_clone_and_commits_to_new_folder(tmp_path, 
 
     def fake_popen(command, **kwargs):
         calls.append((command, kwargs))
+        assert Path(kwargs["env"]["GIT_CONFIG_GLOBAL"]).is_file()
         Path(command[-1]).mkdir()
         return FakeProcess()
 
     monkeypatch.setattr(GitHubClone.subprocess, "Popen", fake_popen)
     results = []
+    errors = []
     worker = GitHubCloneWorker(root, [GitHubRepository("https://github.com/example/repo.git", "repo")])
-    worker.completed.connect(lambda paths: results.extend(paths))
+    worker.finished_cloning.connect(lambda paths, issues: (results.extend(paths), errors.extend(issues)))
     worker.run()
 
     assert results == [str(root / "repo")]
+    assert errors == []
     assert (root / "repo").is_dir()
     command, kwargs = calls[0]
     assert command[0] == "C:/Git/git.exe"
     assert command.count("clone") == 1
+    assert "core.longpaths=true" in command
     assert command[-3] == "--"
+    assert command[-2] == "https://github.com/example/repo.git"
     assert kwargs["shell"] is False
     assert kwargs["stdin"] is GitHubClone.subprocess.DEVNULL
+    assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert kwargs["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "https"
+    assert Path(kwargs["env"]["GIT_CONFIG_GLOBAL"]).is_file() is False
+    assert "GIT_CONFIG_COUNT" not in kwargs["env"]
+    assert "GIT_CONFIG_KEY_0" not in kwargs["env"]
+    assert "GIT_CONFIG_VALUE_0" not in kwargs["env"]
+    assert "--global" not in command
+    assert "credential.helper=" in command
 
 
-def test_clone_worker_keeps_batch_out_of_destination_if_one_clone_fails(tmp_path, monkeypatch):
+def test_clone_worker_reports_partial_success_and_continues_after_failure(tmp_path, monkeypatch):
     root = tmp_path / "repos"
     root.mkdir()
     monkeypatch.setattr(GitHubClone.shutil, "which", lambda _: "git")
 
     class FakeProcess:
         def __init__(self, command):
-            self.command = command
             self.returncode = 1 if command[-2].endswith("bad.git") else 0
             self.stdout = iter(["fatal: rejected\n"] if self.returncode else [])
 
@@ -100,15 +179,46 @@ def test_clone_worker_keeps_batch_out_of_destination_if_one_clone_fails(tmp_path
         return FakeProcess(command)
 
     monkeypatch.setattr(GitHubClone.subprocess, "Popen", fake_popen)
-    errors = []
+    results, errors = [], []
     worker = GitHubCloneWorker(root, [
         GitHubRepository("https://github.com/example/good.git", "good"),
         GitHubRepository("https://github.com/example/bad.git", "bad"),
+        GitHubRepository("https://github.com/example/also-good.git", "also-good"),
     ])
-    worker.failed.connect(errors.append)
+    worker.finished_cloning.connect(lambda paths, issues: (results.extend(paths), errors.extend(issues)))
     worker.run()
 
-    assert errors and "bad" in errors[0]
-    assert not (root / "good").exists()
+    assert results == [str(root / "good"), str(root / "also-good")]
+    assert len(errors) == 1 and "bad" in errors[0]
+    assert (root / "good").is_dir()
+    assert (root / "also-good").is_dir()
     assert not (root / "bad").exists()
-    assert list(root.iterdir()) == []
+    assert sorted(path.name for path in root.iterdir()) == ["also-good", "good"]
+
+
+def test_clone_worker_never_overwrites_existing_destination(tmp_path, monkeypatch):
+    root = tmp_path / "repos"
+    root.mkdir()
+    existing = root / "repo"
+    existing.mkdir()
+    (existing / "keep.txt").write_text("keep", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(GitHubClone.shutil, "which", lambda _: "git")
+    monkeypatch.setattr(GitHubClone.subprocess, "Popen", lambda *a, **k: calls.append(a))
+    results, errors = [], []
+    worker = GitHubCloneWorker(root, [GitHubRepository("https://github.com/example/repo.git", "repo")])
+    worker.finished_cloning.connect(lambda paths, issues: (results.extend(paths), errors.extend(issues)))
+    worker.run()
+
+    assert results == []
+    assert errors and "no se sobrescribió" in errors[0]
+    assert calls == []
+    assert (existing / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert list(root.iterdir()) == [existing]
+
+
+def test_clone_worker_revalidates_repository_before_git(tmp_path):
+    root = tmp_path / "repos"
+    root.mkdir()
+    with pytest.raises(GitHubCloneError):
+        GitHubCloneWorker(root, [GitHubRepository("https://evil.test/owner/repo", "repo")])
