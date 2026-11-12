@@ -190,6 +190,8 @@ def test_allowed_automatic_change_also_has_an_inline_diff(tmp_path, monkeypatch)
         time.sleep(0.005)
     assert not window._busy() and path.read_bytes() == b"New()\n"
     panel = window.current_message.preview
+    assert not panel._diff_loaded  # Large automatic changes must not render until expanded.
+    panel.toggle.setChecked(True)
     assert panel is not None and not panel.isWindow()
     assert not panel.buttons.isEnabled() and "-Old()" in panel.diff.toPlainText()
     window.close()

@@ -66,7 +66,7 @@ class Workspace:
 
     def new_chat(self, project: str = "") -> dict:
         return {"id": uuid.uuid4().hex, "title": "Nueva conversación", "project": project,
-                "messages": [], "draft": "", "updated_at": "", "memory": ""}
+                "messages": [], "draft": "", "updated_at": "", "memory": "", "use_memory": False}
 
     def save_chat(self, chat: dict):
         chat_id = chat.get("id", "")

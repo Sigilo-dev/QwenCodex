@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml"}
+SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml",".lock",".mjs",".cjs",".ndjson",".jsonl",".sh",".cpp",".h",".swift",".mdc",".svg",".tsv"}
 EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime"}
-MAX_FILE_BYTES = 1_000_000
+MAX_FILE_BYTES = 64_000_000
 SUPPORTED_NAMES = {"license", "licence", "notice", "authors", "readme", "changelog", "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
 SENSITIVE_PATTERNS = {
     "email": re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"),
@@ -239,7 +239,7 @@ class FileOperations:
         if not resolved.is_file():
             raise FileAccessError(f"No es un archivo: {resolved}")
         if resolved.stat().st_size > MAX_FILE_BYTES:
-            raise FileAccessError(f"El archivo supera 1 MB: {resolved}")
+            raise FileAccessError(f"El archivo supera 64 MB: {resolved}")
         data = resolved.read_bytes()
         decode_text(data)
         return data
@@ -394,15 +394,20 @@ class FileOperations:
 
         for path in direct_files:
             add(path)
-        roots = direct_dirs or ([self.working_root] if self.working_root else [])
+        roots = direct_dirs or ([self.working_root] if self.working_root and not requested_paths else [])
         candidates, candidate_keys = [], set()
         for path in direct_files + (list(self.iter_files(roots)) if roots else []):
             key = str(path).casefold()
             if key not in candidate_keys:
                 candidates.append(path)
                 candidate_keys.add(key)
+        scope_header = "TASK SCOPE (authoritative paths selected for this request):\n" + "\n".join(str(path) for path in (direct_files + roots))
+        scope_header += f"\nLocal scan: {len(candidates)} supported text files. Do not substitute the default projects directory.\n"
+        scope_header += "Dependency folders, binaries, unsupported types and files above 64 MB are excluded.\n"
+        results.insert(0, scope_header)
+        remaining -= len(scope_header)
         if not candidates and not direct_files:
-            return "No hay archivos locales en el contexto. El usuario puede elegir una carpeta o indicar una ruta."
+            return scope_header + "\nPython found no supported text files in these scopes. Excluded dependencies, binaries and files larger than 64 MB."
         if on_progress:
             on_progress(f"Inventario local: {len(candidates)} archivos de texto autorizados")
         # Exact file names in the instruction get metadata even when excerpts are bounded.
@@ -424,27 +429,33 @@ class FileOperations:
             "phone", "token", "secret", "contraseña", "password", "credential",
         ))
         if literal:
-            inventory = ["LOCAL MATCH INVENTORY (verified exact literal counts):"]
-            total, affected = 0, 0
+            inventory = ["LOCAL MATCH INVENTORY (complete Python scan; compact sample of paths):"]
+            total, affected, insensitive_total, insensitive_files = 0, 0, 0, 0
+            sample = []
+            pattern = re.compile(re.escape(literal), re.I)
             for path in candidates:
                 try:
                     text = normalize_newlines(decode_text(read_local(path)).text)
                 except (OSError, FileAccessError):
                     continue
                 count = text.count(literal)
+                insensitive = len(pattern.findall(text))
                 if count:
                     total += count
                     affected += 1
-                    inventory.append(f"{path}: {count} occurrence(s)")
-                if on_progress and len(inventory) % 25 == 0:
-                    on_progress(f"Búsqueda local: {total} coincidencias en {affected} archivos")
-            if len(inventory) > 1:
-                inventory.insert(1, f"Literal {literal!r}: {total} occurrence(s), {affected} file(s). Use replace_all for compact proposals; Python searches the whole authorized scope.")
-                block = "\n".join(inventory)
-                if len(block) > remaining:
-                    truncated = True
-                results.append(block[:remaining])
-                remaining -= min(remaining, len(block))
+                if insensitive:
+                    insensitive_total += insensitive
+                    insensitive_files += 1
+                    if len(sample) < 8:
+                        sample.append(f"{path}: {count} exact / {insensitive} ignoring case")
+            inventory.append(f"Literal {literal!r}: {total} exact occurrence(s) in {affected} files; {insensitive_total} ignoring case in {insensitive_files} files.")
+            inventory.append("Use replace_all with ignore_case=true for a requested global removal of all naming variants. Use whole_word=false when substrings must also change. Python handles all matching files in bounded batches; do not request individual filenames.")
+            inventory.extend(sample)
+            if insensitive_files > len(sample):
+                inventory.append(f"{insensitive_files - len(sample)} more matching files were counted; paths omitted to keep context bounded.")
+            block = "\n".join(inventory)
+            results.append(block[:remaining])
+            remaining -= min(remaining, len(block))
         elif sensitive_mode:
             inventory = ["LOCAL SENSITIVE DATA SCAN (candidate patterns; review before proposing replacements):"]
             omitted_lines = False
@@ -554,7 +565,7 @@ class FileOperations:
                         raise FileAccessError(f"No es un archivo: {safe}")
                     self._check_supported(safe)
                     if safe.stat().st_size > MAX_FILE_BYTES:
-                        raise FileAccessError(f"El archivo supera 1 MB: {safe}")
+                        raise FileAccessError(f"El archivo supera 64 MB: {safe}")
                     data = safe.read_bytes()
                     decode_text(data)
                     before[path], virtual[k] = data, data
@@ -575,10 +586,10 @@ class FileOperations:
                 if not scope.is_dir() and not scope.is_file():
                     raise FileAccessError("El reemplazo masivo requiere un archivo o carpeta autorizados existentes.")
                 old, new = item.get("old_text"), item.get("new_text")
-                whole_word = item.get("whole_word", True)
-                if not isinstance(old, str) or not old or not isinstance(new, str) or not isinstance(whole_word, bool):
-                    raise FileAccessError("El reemplazo masivo requiere texto literal y whole_word booleano.")
-                pattern = re.compile((r"(?<![\w$])" if whole_word else "") + re.escape(normalize_newlines(old)) + (r"(?![\w$])" if whole_word else ""))
+                whole_word, ignore_case = item.get("whole_word", True), item.get("ignore_case", False)
+                if not isinstance(old, str) or not old or not isinstance(new, str) or not isinstance(whole_word, bool) or not isinstance(ignore_case, bool):
+                    raise FileAccessError("El reemplazo masivo requiere texto literal y opciones booleanas.")
+                pattern = re.compile((r"(?<![\w$])" if whole_word else "") + re.escape(normalize_newlines(old)) + (r"(?![\w$])" if whole_word else ""), re.I if ignore_case else 0)
                 total, affected = 0, 0
                 for path in self.iter_files([scope]):
                     data = virtual.get(key(path)) if key(path) in virtual else self.read_bytes(path)
@@ -661,7 +672,7 @@ class FileOperations:
         for k, path in paths.items():
             old, new = before[path], virtual[k]
             if new is not None and len(new) > MAX_FILE_BYTES:
-                raise FileAccessError(f"El resultado supera 1 MB: {path}")
+                raise FileAccessError(f"El resultado supera 64 MB: {path}")
             if old != new:
                 after[path] = new
                 hashes[path] = sha256(old) if old is not None else None

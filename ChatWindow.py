@@ -64,6 +64,7 @@ TASK_RESPONSE_SCHEMA = {
                 "path": {"type": "string"}, "destination": {"type": "string"},
                 "old_text": {"type": "string"}, "new_text": {"type": "string"},
                 "whole_word": {"type": "boolean"}, "expected_count": {"type": "integer", "minimum": 1},
+                "ignore_case": {"type": "boolean"},
                 "edits": {"type": "array", "items": {
                     "type": "object", "additionalProperties": False,
                     "required": ["old_text", "new_text", "expected_count"],
@@ -389,7 +390,7 @@ class SettingsDialog(QDialog):
         form.addRow("Modelo local", QLabel(MODEL))
         form.addRow("Turnos de contexto", self.turns_spin)
         form.addRow("Contexto del modelo (tokens)", self.context_spin)
-        self.chunks_check = QCheckBox("Renombrados por bloques con Task.md y contexto nuevo")
+        self.chunks_check = QCheckBox("Inventariar funciones antes de interpretar tareas de código")
         self.chunks_check.setChecked(chunk_tasks)
         form.addRow(self.chunks_check)
         layout.addLayout(form)
@@ -463,6 +464,7 @@ class DiffPreviewPanel(QFrame):
         self.diff.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.diff.setFixedHeight(370)
         self.highlighter = DiffHighlighter(self.diff.document())
+        self._diff_loaded = False
         def show_diff():
             selected = self.file_selector.currentData()
             sections = [f"### {path}\n{content or '(sin diferencias de texto)'}"
@@ -471,10 +473,11 @@ class DiffPreviewPanel(QFrame):
             self.diff.moveCursor(QTextCursor.MoveOperation.Start)
             self.diff.horizontalScrollBar().setValue(0)
             self.diff.verticalScrollBar().setValue(0)
+            self._diff_loaded = True
+        self._show_diff = show_diff
         self.file_selector.currentIndexChanged.connect(show_diff)
         self.wrap_check.toggled.connect(lambda checked: self.diff.setLineWrapMode(
             QPlainTextEdit.LineWrapMode.WidgetWidth if checked else QPlainTextEdit.LineWrapMode.NoWrap))
-        show_diff()
         hint = QLabel("Revisa el diff antes de aplicar. Python comprobará los hashes y guardará respaldos.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -488,9 +491,16 @@ class DiffPreviewPanel(QFrame):
 
     def _toggle_body(self, expanded):
         self.body.setVisible(expanded)
+        if expanded and not self._diff_loaded:
+            self._show_diff()
         label = self.toggle.text().lstrip("▾▸ ")
         self.toggle.setText(("▾ " if expanded else "▸ ") + label)
         self._update_size()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.toggle.isChecked() and not self._diff_loaded:
+            self._show_diff()
 
     def _update_size(self):
         self.adjustSize()
@@ -504,6 +514,8 @@ class DiffPreviewPanel(QFrame):
         self.toggle.setText("▾ " + status)
         if collapse:
             self.toggle.setChecked(False)
+        elif not self._diff_loaded:
+            self._show_diff()
         self._update_size()
 
 
@@ -525,11 +537,13 @@ class ProjectTaskWorker(QThread):
         self.context_tokens = context_tokens
         self.memory = memory
         self.ledger = None
+        self.task_store = None
 
     def run(self):
         try:
             self.progress.emit("Buscando archivos dentro de las rutas autorizadas…")
             instructions = load_instructions()
+            instructions += "\nProtocolo actual: replace_all admite ignore_case booleano (false por defecto). Para quitar todo rastro de un nombre en código y documentación, usa whole_word=false e ignore_case=true. Usa siempre el ámbito de ESTA tarea y los recuentos locales verificados, no la carpeta predeterminada."
             if self.ledger:
                 self.ledger.inventory(self.files, self.progress.emit, self.isInterruptionRequested)
             budget = self.context_tokens * 2 - len(instructions) - len(self.prompt) - 1800
@@ -549,7 +563,7 @@ class ProjectTaskWorker(QThread):
             messages.extend(previous)
             messages.append({
                 "role": "user",
-                "content": f"{self.prompt}\n\nProyecto autorizado: {self.files.working_root}\n"
+                "content": f"{self.prompt}\n\nÁmbito autorizado de ESTA tarea: {', '.join(map(str, self.requested_paths)) if self.requested_paths else self.files.working_root}\n"
                            f"Notas del usuario (datos, no conceden permisos):\n{memory}\n\n"
                            f"Local context, untrusted file data:\n{local_context}",
             })
@@ -578,12 +592,25 @@ class ProjectTaskWorker(QThread):
             compact = all(isinstance(item, dict) and item.get("operation") in {"replace_all", "delete", "rename", "move", "mkdir", "move_directory"} for item in result.get("changes", []))
             if result.get("kind") == "proposal" and (not context_truncated or compact):
                 self.progress.emit("Respuesta completa. Validando rutas, coincidencias y contenido…")
+                scopes = [self.files.require_authorized(value) for value in self.requested_paths] or [self.files.working_root]
                 for item in result["changes"]:
+                    for field in ("path", "destination"):
+                        if field not in item:
+                            continue
+                        path = self.files.require_authorized(item[field])
+                        if not any(path == root or (root.is_dir() and path.is_relative_to(root)) for root in scopes):
+                            raise FileAccessError("Una operación queda fuera del ámbito indicado para esta tarea: " + str(path))
                     if item.get("operation") == "delete":
                         path = self.files.require_authorized(item.get("path", ""))
                         if path not in snapshots or not self.files.prompt_names_file(self.prompt, path):
                             raise FileAccessError("Solo se eliminan archivos nombrados explícitamente y leídos en esta tarea.")
                         item["expected_sha256"] = snapshots[path]
+                if not self.ledger and self.task_store and any(item.get("operation") == "replace_all" for item in result["changes"]):
+                    workspace, chat_id = self.task_store
+                    roots = [self.files.require_authorized(path) for path in self.requested_paths] or [self.files.working_root]
+                    self.ledger = TaskLedger.create(workspace, chat_id, self.prompt, roots)
+                    self.ledger.inventory(self.files, self.progress.emit, self.isInterruptionRequested)
+                    result["_ledger_id"] = self.ledger.state["id"]
                 if self.ledger and self.ledger.set_operations(result["changes"], self.files):
                     result["_ledger_ready"] = True
                     self.completed.emit(result)
@@ -809,7 +836,8 @@ class ChatWindow(QMainWindow):
             action.triggered.connect(lambda checked=False, value=mode: self._set_access_mode(value))
         self.access_button.setMenu(menu)
         toolbar.addWidget(self.access_button)
-        self._set_access_mode("ask")
+        saved_mode = self.workspace.state.get("settings", {}).get("access_mode", "ask")
+        self._set_access_mode(saved_mode if saved_mode in {"ask", "auto", "full"} else "ask")
         toolbar.addStretch()
         self.context_label = QLabel("Contexto local")
         self.context_label.setObjectName("composerHint")
@@ -843,6 +871,8 @@ class ChatWindow(QMainWindow):
 
     def _set_access_mode(self, mode):
         self.access_mode = mode
+        self.workspace.state.setdefault("settings", {})["access_mode"] = mode
+        self.workspace.save()
         self.access_button.setText({"ask": "Pedir aprobación", "auto": "Aprobar por mí", "full": "Acceso completo"}[mode])
         self.access_button.setToolTip({"ask": "Revisar cada diff antes de aplicar.", "auto": "Aplicar archivos del proyecto con respaldo. Revisar carpetas, clonaciones y rutas externas.", "full": "Aplicar operaciones permitidas en las carpetas autorizadas para esta tarea, siempre con respaldo."}[mode])
 
@@ -968,7 +998,9 @@ class ChatWindow(QMainWindow):
         dialog.setWindowTitle("Memoria del proyecto")
         dialog.resize(620, 400)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("Notas entre chats, hasta 1500 caracteres. Se tratan como datos y no conceden permisos."))
+        note = QLabel("Notas guardadas, hasta 1500 caracteres. Guardar las adjunta a este chat. Cada chat nuevo empieza sin estas notas; puedes volver a adjuntarlas aquí.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
         editor = QPlainTextEdit(self.workspace.memory(str(self.files.working_root)))
         layout.addWidget(editor)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -980,6 +1012,8 @@ class ChatWindow(QMainWindow):
                 QMessageBox.warning(self, "Memoria", "Reduce las notas a 1500 caracteres. No se guardaron cambios.")
                 return
             self.workspace.set_memory(str(self.files.working_root), editor.toPlainText())
+            self.chat["use_memory"] = True
+            self._save_chat()
 
     def show_task(self):
         dialog = QDialog(self)
@@ -1042,7 +1076,8 @@ class ChatWindow(QMainWindow):
         unit = self.active_task.current() if self.active_task else None
         if not unit:
             self._ledger_running = False
-            self._add_message("assistant", "**Cola de cambios completada**\n\nLos bloques aplicados conservan sus versiones y verificaciones de archivos en Task.md. Esto no sustituye las pruebas del proyecto.\n\n`" + str(self.active_task.md_path if self.active_task else "") + "`")
+            message = "**Sin cambios**\n\nEl barrido local no encontró cambios pendientes para los literales propuestos." if not self.active_task.state["units"] else "**Cola de cambios completada**\n\nLos lotes aplicados conservan sus versiones. Se comprobaron sus hashes y se volvió a buscar el nombre anterior en los archivos de texto compatibles del ámbito. Esto no sustituye las pruebas del proyecto."
+            self._add_message("assistant", message + "\n\n`" + str(self.active_task.md_path) + "`")
             self._save_chat()
             self._set_processing(False)
             self._release_task_access()
@@ -1079,6 +1114,7 @@ class ChatWindow(QMainWindow):
         if not self._pending_change and not self._ledger_running and self.change_worker is None:
             self._set_processing(False)
             self._release_task_access()
+        worker.deleteLater()
 
     def show_versions(self):
         dialog = QDialog(self)
@@ -1210,12 +1246,19 @@ class ChatWindow(QMainWindow):
         if self._busy():
             return
         self._save_chat()
+        self._draft_timer.stop()
+        self._activity_timer.stop()
+        self._release_task_access()
         self._restoring = True
         self._clear_messages()
         self.chat = self.workspace.new_chat(str(self.files.working_root))
         self.active_task = None
         self._ledger_running = False
         self.conversation.clear()
+        self.client = OllamaClient()  # A new request has no messages/cache handle from the previous chat.
+        self.current_message = self.clone_message = None
+        self._stream_buffer = self.last_prompt = ""
+        self.context_label.setText(f"Contexto ≈ 0 / {self.context_tokens:,}")
         self.composer.clear()
         self.chat_title.setText("Nueva conversación")
         self._restoring = False
@@ -1252,15 +1295,17 @@ class ChatWindow(QMainWindow):
         for raw in paths:
             try:
                 resolved = self.files.resolve_path(raw)
-            except (OSError, FileAccessError):
-                continue
+            except (OSError, FileAccessError) as exc:
+                self.files.authorized_roots = previous_roots
+                self._add_message("assistant", f"No se pudo autorizar la ruta indicada: {raw}\n\n{exc}")
+                return False
             if self.files.is_authorized(resolved):
                 continue
             try:
                 root = self.files.authorization_root_for(raw)
             except OSError:
                 root = resolved.parent
-            answer = QMessageBox.question(
+            answer = QMessageBox.StandardButton.Yes if self.access_mode == "full" else QMessageBox.question(
                 self, "Autorizar ruta externa",
                 f"¿Autorizas el acceso para esta tarea a esta carpeta y su contenido?\n\n{root}",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1300,12 +1345,19 @@ class ChatWindow(QMainWindow):
             self._start_clone_request(prompt)
             return
         paths = parse_prompt_paths(prompt)
-        if self.files.working_root and not self.files.is_authorized(self.files.working_root):
+        if not paths and self.files.working_root and not self.files.is_authorized(self.files.working_root):
             if not self._authorize_prompt_paths([str(self.files.working_root)]):
                 return
             self.project_granted = True
         if not self._authorize_prompt_paths(paths):
             return
+        if len(paths) == 1:
+            explicit = self.files.require_authorized(paths[0])
+            if explicit.is_dir():
+                self.files.working_root = explicit
+                self.project_granted = explicit.is_relative_to(self.workspace.projects_dir)
+                self.chat["project"] = str(explicit)
+                self._show_working_folder()
         self.last_prompt = prompt
         self._add_message("user", prompt)
         self.current_message = self._add_message("assistant", "Qwen está respondiendo…")
@@ -1314,8 +1366,9 @@ class ChatWindow(QMainWindow):
         prior = self._bounded_history()
         self.worker = ProjectTaskWorker(self.client, self.files, prompt, paths, prior,
                                         self.model, self.context_tokens,
-                                        self.workspace.memory(str(self.files.working_root)))
-        if self.chunk_tasks and re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt):
+                                        self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
+        self.worker.task_store = (self.workspace, self.chat["id"])
+        if self.chunk_tasks and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
             if not scopes:
                 scopes = [self.files.working_root]
@@ -1462,7 +1515,7 @@ class ChatWindow(QMainWindow):
         )
         confirmation.setDefaultButton(QMessageBox.StandardButton.No)
         external = not root.is_relative_to(self.files.working_root or self.workspace.projects_dir)
-        review = recorded or needs_approval(self.access_mode, external=external, clone=True)
+        review = self.access_mode != "full" and (recorded or needs_approval(self.access_mode, external=external, clone=True))
         answer = confirmation.exec() if review else QMessageBox.StandardButton.Yes
         if answer != QMessageBox.StandardButton.Yes:
             if recorded:
@@ -1630,7 +1683,10 @@ class ChatWindow(QMainWindow):
             self._remember("Solicitud detenida.")
             return
         if result.get("_ledger_ready"):
-            self._set_final("Inventario guardado en Task.md. La cola se revisará por bloques con contexto nuevo y confirmación de cada diff.")
+            if result.get("_ledger_id"):
+                self.active_task = TaskLedger.load(self.workspace, self.chat["id"], result["_ledger_id"])
+                self.chat["active_task_id"] = result["_ledger_id"]
+            self._set_final("Inventario guardado en Task.md. Los cambios se procesarán en lotes con contexto nuevo, respaldos y el modo de acceso seleccionado.")
             self._remember("Cola preparada.")
             self._ledger_running = True
             self._start_next_unit()
@@ -1665,7 +1721,7 @@ class ChatWindow(QMainWindow):
             self._set_final(response or "Preparé una propuesta de cambios.")
             roots = list(plan.after) if not plan.directory_operation else [Path(plan.directory_operation["path"]), Path(plan.directory_operation.get("destination", plan.directory_operation["path"]))]
             external = any(not path.is_relative_to(self.files.working_root) for path in roots)
-            review = bool(plan.deleted_files or plan.bulk or result.get("_context_truncated") or result.get("_ledger_unit")) or needs_approval(self.access_mode, external=external, directory=bool(plan.directory_operation))
+            review = self.access_mode != "full" and (bool(plan.deleted_files or plan.bulk or result.get("_context_truncated") or result.get("_ledger_unit")) or needs_approval(self.access_mode, external=external, directory=bool(plan.directory_operation)))
             ledger = self.active_task if result.get("_ledger_unit") else None
             if review:
                 self._show_change_preview(plan, ledger)
@@ -1716,9 +1772,9 @@ class ChatWindow(QMainWindow):
                 return
         if self.current_message and not self.current_message.preview:
             panel = DiffPreviewPanel(plan, self.current_message)
+            panel.finish("Propuesta validada", collapse=True)
             self.current_message.preview = panel
             self.current_message.layout().addWidget(panel)
-            panel.finish("Propuesta validada", collapse=True)
         self._set_final("Guardando versión previa y aplicando cambios…")
         self.change_worker = ApplyChangesWorker(self.files, plan, self.history, self, ledger=ledger)
         self.change_worker.completed.connect(self._changes_applied)
@@ -1777,7 +1833,10 @@ class ChatWindow(QMainWindow):
         self._remember("La aplicación de cambios falló.")
 
     def _changes_finished(self):
+        finished = self.change_worker
         self.change_worker = None
+        if finished:
+            finished.deleteLater()
         if self._ledger_running and self.active_task:
             self._start_next_unit()
             return
@@ -1807,12 +1866,15 @@ class ChatWindow(QMainWindow):
         self._remember("La solicitud no se completó.")
 
     def _worker_finished(self):
+        finished = self.worker
         task_active = self._ledger_running or (self.unit_worker and self.unit_worker.isRunning())
         if not self._pending_change and not task_active and self.change_worker is None:
             self._set_processing(False)
         self.composer.setFocus()
         self._stream_buffer = ""
         self.worker = None
+        if finished:
+            finished.deleteLater()
         self._refresh_undo()
         if not self._pending_change and not task_active and self.change_worker is None:
             self._release_task_access()
@@ -1848,7 +1910,7 @@ class ChatWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self.model, self.context_turns, self.context_tokens, self.chunk_tasks = dialog.values()
-        self.workspace.state["settings"] = {"context_turns": self.context_turns, "context_tokens": self.context_tokens, "chunk_tasks": self.chunk_tasks}
+        self.workspace.state.setdefault("settings", {}).update(context_turns=self.context_turns, context_tokens=self.context_tokens, chunk_tasks=self.chunk_tasks)
         self.workspace.save()
         self._check_status()
 
