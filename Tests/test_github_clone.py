@@ -21,6 +21,21 @@ def test_normalizes_github_https_url():
     assert repository.name == "QwenCodex"
 
 
+def test_only_recognizes_git_credential_manager_next_to_git(tmp_path):
+    git = tmp_path / "Git" / "cmd" / "git.exe"
+    git.parent.mkdir(parents=True)
+    helper = tmp_path / "Git" / "mingw64" / "bin" / "git-credential-manager.exe"
+    helper.parent.mkdir(parents=True)
+    git.touch()
+    helper.touch()
+    assert GitHubClone._safe_git_credential_helper(str(git)) == "manager"
+
+    helper.unlink()
+    arbitrary = tmp_path / "Git" / "mingw64" / "bin" / "git-credential-evil.exe"
+    arbitrary.touch()
+    assert GitHubClone._safe_git_credential_helper(str(git)) is None
+
+
 def test_extracts_deduplicated_github_links_from_prompt():
     prompt = (
         "Clona https://github.com/example/One.git y "
@@ -113,8 +128,14 @@ def test_recovers_root_from_bare_clone_command_destination_with_spaces(tmp_path)
 def test_clone_worker_runs_only_fixed_github_clone_and_commits_to_new_folder(tmp_path, monkeypatch):
     root = tmp_path / "repos"
     root.mkdir()
+    git_executable = tmp_path / "Git" / "cmd" / "git.exe"
+    git_executable.parent.mkdir(parents=True)
+    git_executable.touch()
+    credential_manager = tmp_path / "Git" / "mingw64" / "bin" / "git-credential-manager.exe"
+    credential_manager.parent.mkdir(parents=True)
+    credential_manager.touch()
     calls = []
-    monkeypatch.setattr(GitHubClone.shutil, "which", lambda _: "C:/Git/git.exe")
+    monkeypatch.setattr(GitHubClone.shutil, "which", lambda _: str(git_executable))
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "url.file://evil/.insteadOf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
@@ -142,9 +163,10 @@ def test_clone_worker_runs_only_fixed_github_clone_and_commits_to_new_folder(tmp
     assert errors == []
     assert (root / "repo").is_dir()
     command, kwargs = calls[0]
-    assert command[0] == "C:/Git/git.exe"
+    assert command[0] == str(git_executable)
     assert command.count("clone") == 1
     assert "core.longpaths=true" in command
+    assert "credential.helper=manager" in command
     assert command[-3] == "--"
     assert command[-2] == "https://github.com/example/repo.git"
     assert kwargs["shell"] is False
@@ -157,7 +179,7 @@ def test_clone_worker_runs_only_fixed_github_clone_and_commits_to_new_folder(tmp
     assert "GIT_CONFIG_KEY_0" not in kwargs["env"]
     assert "GIT_CONFIG_VALUE_0" not in kwargs["env"]
     assert "--global" not in command
-    assert "credential.helper=" in command
+    assert "-c" in command and "credential.helper=" in command
 
 
 def test_clone_worker_reports_partial_success_and_continues_after_failure(tmp_path, monkeypatch):

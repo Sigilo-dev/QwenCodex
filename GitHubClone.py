@@ -51,6 +51,25 @@ def validate_github_url(value: str) -> GitHubRepository:
     return GitHubRepository(f"https://github.com/{owner}/{name}.git", name)
 
 
+def _safe_git_credential_helper(git: str) -> str | None:
+    """Allow only Git Credential Manager shipped beside the selected Git install."""
+    git_path = Path(git).absolute()
+    candidate_dirs = [
+        git_path.parent,
+        git_path.parent.parent / "mingw64" / "bin",
+        git_path.parent.parent / "bin",
+        git_path.parent.parent.parent / "mingw64" / "bin",
+    ]
+    for directory in candidate_dirs:
+        for executable, helper in (
+            ("git-credential-manager.exe", "manager"),
+            ("git-credential-manager-core.exe", "manager-core"),
+        ):
+            if (directory / executable).is_file():
+                return helper
+    return None
+
+
 def extract_github_repositories(prompt: str) -> list[GitHubRepository]:
     candidates = re.findall(r"(?i)https://github\.com/[^\s<>\"'`()\[\]{}]+", prompt)
     repositories: list[GitHubRepository] = []
@@ -203,6 +222,7 @@ class GitHubCloneWorker(QThread):
         if not git:
             self.finished_cloning.emit([], ["No se encontró Git for Windows. Instálalo y vuelve a intentarlo."])
             return
+        credential_helper = _safe_git_credential_helper(git)
         if self.root.is_symlink() or not self.root.is_dir():
             self.finished_cloning.emit([], ["La carpeta destino ya no está disponible."])
             return
@@ -244,8 +264,10 @@ class GitHubCloneWorker(QThread):
                     "-c", "credential.helper=",
                     "-c", "protocol.file.allow=never",
                     "-c", "protocol.ext.allow=never",
-                    "clone", "--progress", "--", repository.url, str(staged),
                 ]
+                if credential_helper:
+                    command.extend(["-c", f"credential.helper={credential_helper}"])
+                command.extend(["clone", "--progress", "--", repository.url, str(staged)])
                 process = None
                 try:
                     process = subprocess.Popen(

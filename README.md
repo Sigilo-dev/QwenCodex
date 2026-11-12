@@ -53,11 +53,12 @@ En esta copia local, el entorno .venv, OllamaRuntime y el modelo quedan en E:\Qw
 - Para clonar, indica los nombres de los repositorios o pega sus URLs HTTPS de GitHub. Incluye una carpeta de destino, por ejemplo: `Clona estos repositorios en E:\Repos`. Si ya elegiste una carpeta con **Elegir carpeta**, también se puede usar como destino.
 - Cuando escribes nombres, Qwen propone una lista JSON de URLs. La app enseña cada URL y su ruta destino en **Detalles** y requiere confirmación; si la propuesta no es correcta, cancela y pega las URLs correctas.
 - También puedes pegar una lista de comandos antigua: la app toma únicamente URLs válidas de GitHub y la carpeta destino. Nunca ejecuta el texto del comando pegado.
+- Si Git for Windows incluye Git Credential Manager, la app puede reutilizar la cuenta ya iniciada para repositorios privados; no guarda credenciales ni acepta helpers configurados por terceros.
 
 ## Protección y límites
 
 - Qwen propone operaciones JSON; Python valida rutas, coincidencias, contexto y estado de los archivos antes de presentar el diff.
-- La app nunca ejecuta código generado ni comandos arbitrarios. Su única excepción es una invocación fija de `git clone` con URL HTTPS de `github.com`, después de mostrar el destino exacto y recibir confirmación. No ejecuta `git config --global` ni usa la configuración global o del sistema de Git; por eso la clonación está pensada para repositorios públicos y no usa credenciales privadas. Desactiva hooks, filtros externos, protocolos locales y la descarga automática de Git LFS.
+- La app nunca ejecuta código generado ni comandos arbitrarios. Su única excepción es una invocación fija de `git clone` con URL HTTPS de `github.com`, después de mostrar el destino exacto y recibir confirmación. No ejecuta `git config --global` ni usa la configuración global o del sistema de Git. Solo habilita el helper oficial Git Credential Manager si está instalado junto a Git for Windows; no ejecuta helpers personalizados. Desactiva hooks, filtros externos, protocolos locales y la descarga automática de Git LFS.
 - Cada repositorio se clona primero en una carpeta temporal y solo se mueve al destino cuando termina bien. Un fallo no borra los repositorios que sí se descargaron. Los destinos que ya existen se omiten sin sobrescribirlos. Se activa `core.longpaths` solo para esa invocación de Git, sin cambiar la configuración global.
 - Solo se leen los tipos de texto y código enumerados en FileOperations.py. Se omiten .git, node_modules, .venv, dist y build, además de archivos binarios.
 - Los enlaces simbólicos a rutas fuera de las carpetas autorizadas no se siguen.
