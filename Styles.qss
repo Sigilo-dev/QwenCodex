@@ -90,7 +90,7 @@ QListWidget::item:hover { background: #242424; }
 #userMessage { background: #303030; border: 0; border-radius: 20px; }
 #assistantMessage { background: transparent; border: 0; }
 #messageRole { color: #999; font-size: 9pt; }
-#taskActivity { color: #b6a58c; font-size: 9pt; padding-top: 8px; background: transparent; }
+#taskActivity { color: #969696; font-size: 9pt; padding: 0 0 3px; background: transparent; }
 QTextBrowser { background: transparent; border: 0; color: #ececec; selection-background-color: #525252; }
 #composerCard { background: #303030; border: 1px solid #3b3b3b; border-radius: 24px; }
 #composer { background: transparent; border: 0; padding: 8px 6px; font-size: 10.5pt; }

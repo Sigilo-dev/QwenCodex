@@ -32,6 +32,27 @@ def test_composer_enter_sends_and_control_enter_adds_a_line():
     assert composer.toPlainText() == "first line\n"
 
 
+def test_task_activity_is_above_the_assistant_reply_and_muted():
+    app_instance()
+    message = ui.MessageWidget("assistant", "Qwen is responding…")
+    layout = message.layout()
+    assert layout.indexOf(message.activity) < layout.indexOf(message.browser)
+    assert "#taskActivity { color: #969696;" in ui.ChatWindow._load_styles()
+
+
+def test_interface_icons_are_local_lucide_svgs():
+    app_instance()
+    icons = (
+        "arrow-left", "arrow-right", "panel-left", "square-pen", "folder",
+        "history", "list-checks", "sliders-horizontal", "notebook-text", "shield",
+        "shield-check", "circle-check", "check", "arrow-up", "plus", "square",
+        "minus", "maximize", "copy", "x", "chevron-down", "chevron-right",
+    )
+    for name in icons:
+        assert not ui.line_icon(name).isNull(), name
+    assert ui.line_icon("../QwenCodex").isNull()
+
+
 def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, monkeypatch):
     app_instance()
     store = Workspace(tmp_path / "LocalWorkspace")

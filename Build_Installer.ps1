@@ -10,7 +10,7 @@ $qwenOriginalPath = $env:PATH
 try {
     # Never resolve ICU/UCRT from Poppler, libheif or another developer toolchain.
     $env:PATH = "$PSScriptRoot\.venv\Scripts;$qwenBasePython;$qwenBasePython\DLLs;$env:SystemRoot\System32;$env:SystemRoot"
-    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenCodex --icon 'QwenCodex.ico' --add-data 'QwenCodex.ico:.' --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' Main.py
+    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenCodex --icon 'QwenCodex.ico' --add-data 'QwenCodex.ico:.' --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' --add-data 'Assets/Icons:Assets/Icons' Main.py
 if ($LASTEXITCODE -ne 0) { throw 'Could not package the application.' }
 } finally {
     $env:PATH = $qwenOriginalPath

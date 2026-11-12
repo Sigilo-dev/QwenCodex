@@ -14,9 +14,10 @@ from urllib.parse import parse_qs, quote
 from PySide6.QtCore import QPointF, QRectF, QThread, Qt, QEvent, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction, QColor, QCloseEvent, QFontDatabase, QFontMetrics, QIcon, QKeyEvent, QKeySequence, QPainter,
-    QPainterPath, QPen, QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+    QPen, QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
     QTextLayout, QTextOption, QPalette,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractScrollArea, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -95,110 +96,35 @@ TASK_RESPONSE_SCHEMA = {
 }
 
 
+_ICON_CACHE: dict[tuple[str, str], QIcon] = {}
+
+
 def line_icon(name: str, color="#c7c7c7") -> QIcon:
+    """Render a locally bundled Lucide SVG, recolored for the active UI state."""
+    key = (name, color)
+    if key in _ICON_CACHE:
+        return _ICON_CACHE[key]
+    # The fixed-name check prevents an accidental path lookup outside the icon pack.
+    if not re.fullmatch(r"[a-z0-9-]+", name):
+        return QIcon()
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    path = base / "Assets" / "Icons" / "Lucide" / f"{name}.svg"
+    try:
+        svg = path.read_bytes().replace(b"currentColor", color.encode("ascii"))
+    except (OSError, UnicodeError):
+        return QIcon()
+    renderer = QSvgRenderer(svg)
+    if not renderer.isValid():
+        return QIcon()
     pixmap = QPixmap(24, 24)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor(color), 1.8, Qt.PenStyle.SolidLine,
-                        Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    if name == "new":
-        painter.drawRoundedRect(QRectF(4.5, 4.5, 12, 15), 2, 2)
-        painter.drawLine(QPointF(8, 15), QPointF(17.5, 5.5))
-        painter.drawLine(QPointF(15, 5.5), QPointF(18, 8.5))
-        painter.drawLine(QPointF(8, 15), QPointF(7, 18))
-    elif name == "folder":
-        path = QPainterPath(QPointF(3.5, 7.5))
-        path.lineTo(9, 7.5)
-        path.lineTo(11, 9.5)
-        path.lineTo(20.5, 9.5)
-        path.lineTo(19, 18.5)
-        path.lineTo(4.5, 18.5)
-        path.closeSubpath()
-        painter.drawPath(path)
-    elif name == "undo":
-        painter.drawLine(QPointF(19, 11), QPointF(7, 11))
-        painter.drawLine(QPointF(7, 11), QPointF(12, 6))
-        painter.drawLine(QPointF(7, 11), QPointF(12, 16))
-        painter.drawArc(QRectF(7, 10, 13, 10), -80 * 16, 170 * 16)
-    elif name == "settings":
-        painter.drawEllipse(QRectF(8, 8, 8, 8))
-        painter.drawEllipse(QRectF(10.5, 10.5, 3, 3))
-        for angle in range(0, 360, 45):
-            radians = math.radians(angle)
-            painter.drawLine(
-                QPointF(12 + 6.5 * math.cos(radians), 12 + 6.5 * math.sin(radians)),
-                QPointF(12 + 9 * math.cos(radians), 12 + 9 * math.sin(radians)),
-            )
-    elif name == "send":
-        painter.drawLine(QPointF(12, 18), QPointF(12, 6))
-        painter.drawLine(QPointF(12, 6), QPointF(6.5, 11.5))
-        painter.drawLine(QPointF(12, 6), QPointF(17.5, 11.5))
-    elif name == "plus":
-        painter.drawLine(5, 12, 19, 12)
-        painter.drawLine(12, 5, 12, 19)
-    elif name == "stop":
-        painter.fillRect(QRectF(7, 7, 10, 10), QColor(color))
-    elif name == "sidebar":
-        painter.drawRoundedRect(QRectF(4, 5, 16, 14), 2, 2)
-        painter.drawLine(10, 5, 10, 19)
-    elif name == "back":
-        painter.drawLine(19, 12, 5, 12)
-        painter.drawLine(5, 12, 11, 6)
-        painter.drawLine(5, 12, 11, 18)
-    elif name == "forward":
-        painter.drawLine(5, 12, 19, 12)
-        painter.drawLine(19, 12, 13, 6)
-        painter.drawLine(19, 12, 13, 18)
-    elif name == "history":
-        painter.drawEllipse(QRectF(4, 4, 16, 16))
-        painter.drawLine(12, 7, 12, 12)
-        painter.drawLine(12, 12, 16, 14)
-    elif name == "memory":
-        painter.drawRoundedRect(QRectF(5, 4, 14, 16), 2, 2)
-        for y in (8, 12, 16):
-            painter.drawLine(8, y, 16, y)
-    elif name == "close":
-        painter.drawLine(6, 6, 18, 18)
-        painter.drawLine(18, 6, 6, 18)
-    elif name == "minimize":
-        painter.drawLine(5, 17, 19, 17)
-    elif name == "maximize":
-        painter.drawRoundedRect(QRectF(5, 5, 14, 14), 1, 1)
-    elif name == "restore":
-        painter.drawRect(QRectF(8, 5, 11, 11))
-        painter.drawLine(5, 8, 5, 19)
-        painter.drawLine(5, 19, 16, 19)
-        painter.drawLine(5, 8, 8, 8)
-    elif name == "security":
-        path = QPainterPath(QPointF(12, 3.5))
-        path.lineTo(19, 6.5)
-        path.lineTo(18, 14)
-        path.quadTo(16, 18, 12, 20.5)
-        path.quadTo(8, 18, 6, 14)
-        path.lineTo(5, 6.5)
-        path.closeSubpath()
-        painter.drawPath(path)
-    elif name == "shield":
-        path = QPainterPath(QPointF(12, 3.5))
-        path.lineTo(19, 6.5)
-        path.lineTo(18, 14)
-        path.quadTo(16, 18, 12, 20.5)
-        path.quadTo(8, 18, 6, 14)
-        path.lineTo(5, 6.5)
-        path.closeSubpath()
-        painter.drawPath(path)
-        painter.drawLine(8.5, 11.5, 11, 14)
-        painter.drawLine(11, 14, 15.5, 9.5)
-    elif name == "approval":
-        painter.drawEllipse(QRectF(4, 4, 16, 16))
-        painter.drawLine(8, 12, 11, 15)
-        painter.drawLine(11, 15, 16, 9)
-    elif name == "check":
-        painter.drawLine(5, 12, 10, 17)
-        painter.drawLine(10, 17, 19, 7)
+    renderer.render(painter, QRectF(0, 0, 24, 24))
     painter.end()
-    return QIcon(pixmap)
+    icon = QIcon(pixmap)
+    _ICON_CACHE[key] = icon
+    return icon
 
 
 class AppBar(QFrame):
@@ -377,14 +303,14 @@ class MessageWidget(QFrame):
             self.role_label = QLabel("Qwen Codex")
             self.role_label.setObjectName("messageRole")
             layout.addWidget(self.role_label)
-        self.browser = MarkdownBrowser(self)
-        layout.addWidget(self.browser)
-        self.browser.set_message(text)
         self.activity = QLabel()
         self.activity.setObjectName("taskActivity")
         self.activity.setWordWrap(True)
         self.activity.hide()
         layout.addWidget(self.activity)
+        self.browser = MarkdownBrowser(self)
+        layout.addWidget(self.browser)
+        self.browser.set_message(text)
 
     def set_activity(self, text: str):
         self.activity.setText(text)
@@ -538,7 +464,8 @@ class DiffPreviewPanel(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
-        self.toggle = QPushButton(f"▾ Proposed changes · {len(plan.diffs)} paths")
+        self.toggle = QPushButton(f"Proposed changes · {len(plan.diffs)} paths")
+        self.toggle.setIcon(line_icon("chevron-down"))
         self.toggle.setObjectName("diffToggle")
         self.toggle.setCheckable(True)
         self.toggle.setChecked(True)
@@ -601,8 +528,7 @@ class DiffPreviewPanel(QFrame):
         self.body.setVisible(expanded)
         if expanded and not self._diff_loaded:
             self._show_diff()
-        label = self.toggle.text().lstrip("▾▸ ")
-        self.toggle.setText(("▾ " if expanded else "▸ ") + label)
+        self.toggle.setIcon(line_icon("chevron-down" if expanded else "chevron-right"))
         self._update_size()
 
     def showEvent(self, event):
@@ -619,7 +545,8 @@ class DiffPreviewPanel(QFrame):
     def finish(self, status: str, *, collapse=True):
         self.buttons.setEnabled(False)
         self.buttons.hide()
-        self.toggle.setText("▾ " + status)
+        self.toggle.setText(status)
+        self.toggle.setIcon(line_icon("chevron-down"))
         if collapse:
             self.toggle.setChecked(False)
         elif not self._diff_loaded:
@@ -848,9 +775,9 @@ class ChatWindow(QMainWindow):
         app_bar_layout = QHBoxLayout(app_bar)
         app_bar_layout.setContentsMargins(12, 2, 12, 2)
         app_bar_layout.setSpacing(4)
-        self.back_button = self._icon_button("back", "Back", lambda: self._navigate_chat(-1))
-        self.forward_button = self._icon_button("forward", "Forward", lambda: self._navigate_chat(1))
-        self.sidebar_button = self._icon_button("sidebar", "Toggle sidebar", lambda: self._toggle_sidebar())
+        self.back_button = self._icon_button("arrow-left", "Back", lambda: self._navigate_chat(-1))
+        self.forward_button = self._icon_button("arrow-right", "Forward", lambda: self._navigate_chat(1))
+        self.sidebar_button = self._icon_button("panel-left", "Toggle sidebar", lambda: self._toggle_sidebar())
         app_bar_layout.addWidget(self.back_button)
         app_bar_layout.addWidget(self.forward_button)
         app_bar_layout.addWidget(self.sidebar_button)
@@ -861,7 +788,7 @@ class ChatWindow(QMainWindow):
         app_bar_layout.addStretch(1)
         self.minimize_button = self._icon_button("minimize", "Minimize", lambda: self.showMinimized())
         self.maximize_button = self._icon_button("maximize", "Maximize", self._toggle_maximized)
-        self.close_window_button = self._icon_button("close", "Close window", self.close)
+        self.close_window_button = self._icon_button("x", "Close window", self.close)
         self.close_window_button.setObjectName("windowCloseButton")
         app_bar_layout.addWidget(self.minimize_button)
         app_bar_layout.addWidget(self.maximize_button)
@@ -889,7 +816,7 @@ class ChatWindow(QMainWindow):
         brand_row.addStretch(1)
         nav.addLayout(brand_row)
         self.new_chat_button = QPushButton("New Chat")
-        self.new_chat_button.setIcon(line_icon("new"))
+        self.new_chat_button.setIcon(line_icon("square-pen"))
         self.new_chat_button.setObjectName("newChatButton")
         self.new_chat_button.clicked.connect(self.new_chat)
         nav.addWidget(self.new_chat_button)
@@ -903,8 +830,8 @@ class ChatWindow(QMainWindow):
         self.chats_list.customContextMenuRequested.connect(self._chat_context_menu)
         nav.addWidget(self.chats_list, 1)
         self.versions_button = self._sidebar_action("history", "Versions", "Local versions and recovery", self.show_versions)
-        self.tasks_button = self._sidebar_action("history", "Plan by blocks", "View the current task plan", self.show_task)
-        self.settings_button = self._sidebar_action("settings", "Context settings", "Configure conversation context", self.open_settings)
+        self.tasks_button = self._sidebar_action("list-checks", "Plan by blocks", "View the current task plan", self.show_task)
+        self.settings_button = self._sidebar_action("sliders-horizontal", "Context settings", "Configure conversation context", self.open_settings)
         nav.addWidget(self.versions_button)
         nav.addWidget(self.tasks_button)
         nav.addWidget(self.settings_button)
@@ -919,7 +846,7 @@ class ChatWindow(QMainWindow):
         head = QHBoxLayout(header)
         head.setContentsMargins(18, 8, 20, 8)
         head.setSpacing(10)
-        self.header_new_chat_button = self._icon_button("new", "New Chat (Ctrl+N)", lambda: self.new_chat())
+        self.header_new_chat_button = self._icon_button("square-pen", "New Chat (Ctrl+N)", lambda: self.new_chat())
         head.addWidget(self.header_new_chat_button)
         titles = QVBoxLayout()
         titles.setSpacing(1)
@@ -940,7 +867,7 @@ class ChatWindow(QMainWindow):
         self.status_label.setToolTip("Ollama is not ready")
         self.status_label.setAccessibleName("Ollama status")
         head.addWidget(self.status_label)
-        self.memory_button = self._icon_button("memory", "Project memory", self.edit_memory)
+        self.memory_button = self._icon_button("notebook-text", "Project memory", self.edit_memory)
         head.addWidget(self.memory_button)
         main.addWidget(header)
         self.find_bar = QFrame()
@@ -956,7 +883,7 @@ class ChatWindow(QMainWindow):
         find_next = QPushButton("Next")
         find_next.clicked.connect(self._find_next)
         find_layout.addWidget(find_next)
-        close_find = self._icon_button("close", "Close find", lambda: self._toggle_find(False))
+        close_find = self._icon_button("x", "Close find", lambda: self._toggle_find(False))
         find_layout.addWidget(close_find)
         self.find_bar.hide()
         main.addWidget(self.find_bar)
@@ -998,7 +925,7 @@ class ChatWindow(QMainWindow):
         self.access_button = QToolButton()
         self.access_button.setObjectName("accessButton")
         self.access_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.access_button.setIcon(line_icon("security", "#d98744"))
+        self.access_button.setIcon(line_icon("shield", "#d98744"))
         self.access_button.setIconSize(QSize(16, 16))
         self.access_button.clicked.connect(self._show_access_menu)
         toolbar.addWidget(self.access_button)
@@ -1013,7 +940,7 @@ class ChatWindow(QMainWindow):
         model.setObjectName("modelLabel")
         toolbar.addWidget(model)
         self.send_button = QToolButton()
-        self.send_button.setIcon(line_icon("send", "#171717"))
+        self.send_button.setIcon(line_icon("arrow-up", "#171717"))
         self.send_button.setIconSize(QSize(18, 18))
         self.send_button.setObjectName("sendButton")
         self.send_button.setToolTip("Send (Enter) · New line (Ctrl+Enter)")
@@ -1050,9 +977,9 @@ class ChatWindow(QMainWindow):
         self.access_checks = {}
         self.access_icons = {}
         options = (
-            ("ask", "Ask for approval", "Review every file change and confirm repository clones.", "approval"),
-            ("auto", "Approve for me", "Apply safe file edits with backups. Ask before folder moves, clones, or external paths.", "shield"),
-            ("full", "Full access", "No per-change prompts inside folders you authorize for this task. Path checks and backups stay active.", "security"),
+            ("ask", "Ask for approval", "Review every file change and confirm repository clones.", "circle-check"),
+            ("auto", "Approve for me", "Apply safe file edits with backups. Ask before folder moves, clones, or external paths.", "shield-check"),
+            ("full", "Full access", "No per-change prompts inside folders you authorize for this task. Path checks and backups stay active.", "shield"),
         )
         for mode, title, description, icon_name in options:
             option = QPushButton()
@@ -1139,7 +1066,7 @@ class ChatWindow(QMainWindow):
         if not hasattr(self, "maximize_button"):
             return
         maximized = self.isMaximized()
-        self.maximize_button.setIcon(line_icon("restore" if maximized else "maximize"))
+        self.maximize_button.setIcon(line_icon("copy" if maximized else "maximize"))
         self.maximize_button.setToolTip("Restore" if maximized else "Maximize")
 
     def _sidebar_action(self, icon, text, tooltip, callback):
@@ -2067,7 +1994,7 @@ class ChatWindow(QMainWindow):
                     message.set_activity("")
         self.composer.setEnabled(not active)
         self.send_button.setEnabled(not self.change_worker or not self.change_worker.isRunning())
-        self.send_button.setIcon(line_icon("stop" if active else "send", "#171717"))
+        self.send_button.setIcon(line_icon("square" if active else "arrow-up", "#171717"))
         self.send_button.setToolTip("Stop" if active else "Send (Enter) · New line (Ctrl+Enter)")
         self.send_button.setAccessibleName("Stop" if active else "Send")
         self.new_chat_button.setEnabled(not active)

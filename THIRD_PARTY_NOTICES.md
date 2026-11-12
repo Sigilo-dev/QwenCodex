@@ -5,5 +5,6 @@ Qwen Codex bundles Python, PySide6/Qt, Shiboken, and the PyInstaller bootloader.
 - Python is distributed under the PSF license. The license text is included in `Licenses/Python.txt`. Sources: https://www.python.org/downloads/source/
 - PySide6, Shiboken, and Qt modules are distributed under their respective open-source licenses, including LGPLv3. The applicable license texts and original notices are included in `Licenses`. Sources: https://code.qt.io/cgit/pyside/pyside-setup.git/ and https://code.qt.io/cgit/qt/
 - PyInstaller is distributed under the GPL with an exception for distributing bundled applications: https://pyinstaller.org/en/stable/license.html
+- The interface icons are from the Lucide collection available through [Yesicon](https://yesicon.app/es/lucide) and are bundled as local SVG files. Lucide's ISC license and the MIT license for icons derived from Feather are included in `Licenses/Lucide-ISC.txt` and `Licenses/Feather-MIT.txt`. Sources: https://lucide.dev/license and https://api.iconify.design/lucide/.
 
 The installer does not bundle Qwen weights or Ollama. It can copy an existing local engine/model selected by the user. Their licenses and terms remain those of the original engine and model.
