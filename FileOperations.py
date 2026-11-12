@@ -596,4 +596,12 @@ class FileOperations:
             raise FileAccessError("Falló la reversión automática: " + "; ".join(errors))
 
     def undo(self, history):
-        return history.undo(self._restore)
+        def restore_authorized(before, after):
+            for path in set(before) | set(after):
+                candidate = Path(path)
+                resolved = self.require_authorized(candidate)
+                if any(parent.is_symlink() for parent in (candidate, *candidate.parents)):
+                    raise FileAccessError(f"No se restaura a través de enlaces simbólicos: {resolved}")
+            self._restore(before, after)
+
+        return history.undo(restore_authorized)

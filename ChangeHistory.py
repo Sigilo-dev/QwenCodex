@@ -16,8 +16,7 @@ class ChangeHistory:
 
     def __init__(self, storage_dir: str | Path | None = None):
         if storage_dir is None:
-            base = os.environ.get("LOCALAPPDATA")
-            storage_dir = Path(base) / "QwenLocal" if base else Path.home() / ".qwenlocal"
+            storage_dir = Path(__file__).resolve().parent / "data"
         self.storage_dir = Path(storage_dir)
         self.backups_dir = self.storage_dir / "backups"
         self.manifest_path = self.storage_dir / "history.json"
@@ -101,6 +100,15 @@ class ChangeHistory:
         if not self.can_undo:
             return None
         return self._manifest["entries"][-1].get("label", "Cambios")
+
+    @property
+    def last_paths(self) -> list[str]:
+        if not self.can_undo:
+            return []
+        return list(dict.fromkeys(
+            item["path"] for item in self._manifest["entries"][-1].get("after", [])
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        ))
 
     def undo(self, restore_callback) -> str:
         if not self.can_undo:

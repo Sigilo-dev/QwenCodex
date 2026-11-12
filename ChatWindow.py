@@ -559,6 +559,8 @@ class ChatWindow(QMainWindow):
         if not self.history.can_undo:
             QMessageBox.information(self, "Deshacer", "No hay cambios aplicados para deshacer.")
             return
+        if not self._authorize_prompt_paths(self.history.last_paths):
+            return
         try:
             label = self.files.undo(self.history)
             self._add_message("assistant", f"**Operación deshecha**\n\n{label}")

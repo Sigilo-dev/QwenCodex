@@ -57,7 +57,7 @@ En esta copia local, el entorno .venv, OllamaRuntime y el modelo quedan en E:\Qw
 - Solo se leen los tipos de texto y código enumerados en FileOperations.py. Se omiten .git, node_modules, .venv, dist y build, además de archivos binarios.
 - Los enlaces simbólicos a rutas fuera de las carpetas autorizadas no se siguen.
 - Si un archivo cambia tras preparar la vista previa, la aplicación rechaza el plan.
-- Las copias para deshacer y su manifiesto se guardan en %LOCALAPPDATA%\QwenLocal. Las carpetas autorizadas no se conservan después de cerrar la app.
+- Las copias para deshacer y su manifiesto se guardan en `data` junto a la aplicación. Las carpetas autorizadas no se conservan después de cerrar la app; el botón **Deshacer** vuelve a pedir permiso si hace falta.
 - La inferencia se hace en Ollama local; el contenido del proyecto no se envía a servicios externos ni se guarda en logs.
 
 ## Pruebas

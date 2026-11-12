@@ -119,6 +119,29 @@ def test_move_is_previewed_and_reversible(tmp_path):
     assert not destination.exists()
 
 
+def test_undo_requires_reauthorizing_folder_after_restart(tmp_path):
+    root, service, history = make_service(tmp_path)
+    source = root / "module.py"
+    source.write_text("before\n", encoding="utf-8")
+    plan = service.prepare_changes([{
+        "operation": "replace",
+        "path": str(source),
+        "old_text": "before",
+        "new_text": "after",
+        "expected_count": 1,
+    }])
+    service.apply_changes(plan, history)
+
+    fresh_service = FileOperations()
+    with pytest.raises(FileAccessError, match="fuera"):
+        fresh_service.undo(ChangeHistory(tmp_path / "history"))
+    assert source.read_text(encoding="utf-8") == "after\n"
+
+    fresh_service.set_working_root(root)
+    fresh_service.undo(ChangeHistory(tmp_path / "history"))
+    assert source.read_text(encoding="utf-8") == "before\n"
+
+
 def test_create_is_confirmable_and_reversible(tmp_path):
     root, service, history = make_service(tmp_path)
     created = root / "new_module.ts"
