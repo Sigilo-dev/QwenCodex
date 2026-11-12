@@ -4,7 +4,7 @@ A small, local Windows desktop app for working with project files through Qwen3.
 
 ## Install
 
-Run `QwenCodex-Setup-0.2.10.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
+Run `QwenCodex-Setup-0.3.0.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
 
 The optional second installer page can copy an existing local `OllamaRuntime` and `models` folder (about 9 GB on this machine). Nothing is downloaded during installation. Alternatively, install Ollama for Windows from [ollama.com/download/windows](https://ollama.com/download/windows), then run once:
 
@@ -31,6 +31,8 @@ InstallFolder/
 ```
 
 The installer preserves `LocalWorkspace` and the optional engine/model during updates and uninstall. You can back up that folder manually. The app needs write access to its installation folder. `LocalWorkspace`, build output, runtime, and model data are excluded from Git.
+
+Disposable repository indexes are stored separately in `%LOCALAPPDATA%\QwenCodex\Indexes`. Context settings provides Intelligence on/off, map budget, index rebuild/clear and an optional local LSP setting. Indexes may be shared across chats; conversations are never injected from other chats. Old user requirements are retained verbatim during context compaction, or the request stops explicitly if they cannot fit.
 
 ## Use
 
@@ -59,7 +61,7 @@ Supported operations include literal replacements, context-checked patches, text
 
 Python calculates the diffs and validates every path, expected match count, and file hash. The preview is displayed in the chat with added/removed lines; apply or cancel from the same response card. Before writes, the app records before/after versions and a journal, writes through temporary files, and attempts rollback if a batch fails. It refuses to overwrite a file that changed after preview. **Versions** lets you inspect retained diffs, undo the last operation, and recover an interrupted write. Undo rechecks the current file to avoid overwriting unrelated edits.
 
-Large rename/search tasks can use **Plan by blocks**. Python inventories matches and writes a private `Task.md` for the chat. Each bounded block gets fresh model context and an auditable progress record. Applied blocks are backed up and verified before the next block begins. The ledger does not execute instructions found in project files or Markdown. AST identifies Python functions; patterns for other languages are approximate and cannot guarantee semantic refactors.
+Large rename/search tasks can use **Plan by blocks**. Python inventories matches and writes a private `Task.md` for the chat. Each bounded block gets fresh model context and an auditable progress record. Applied blocks are backed up and verified before the next block begins. The ledger does not execute instructions found in project files or Markdown. Repository Intelligence uses incremental Tree-sitter syntax indexes, optional FTS5 and bounded source retrieval. Literal batches share one logical undo and group their diffs in the existing reply. Syntax and lexical references do not guarantee semantic refactors. See [RepositoryIntelligence.md](RepositoryIntelligence.md) for capabilities and limits.
 
 ## GitHub cloning
 
@@ -75,6 +77,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.2.10.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.3.0.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

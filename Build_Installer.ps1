@@ -36,15 +36,21 @@ Copy-Item -Path 'Licenses\*.txt' -Destination $qwenLicenseTarget -Force
 Copy-Item -LiteralPath (Join-Path $qwenBasePython 'LICENSE.txt') -Destination (Join-Path $qwenLicenseTarget 'Python.txt') -Force
 Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.md' -Destination 'dist\QwenCodex' -Force
 foreach ($qwenPackage in Get-ChildItem '.venv\Lib\site-packages' -Directory -Filter '*.dist-info') {
-    if ($qwenPackage.Name -match '^(pyside6|shiboken6|pyinstaller)') {
+    if ($qwenPackage.Name -match '^(pyside6|shiboken6|pyinstaller|tree_sitter)') {
         $qwenPackageLicenses = Join-Path $qwenPackage.FullName 'licenses'
         if (Test-Path -LiteralPath $qwenPackageLicenses) {
             Copy-Item -LiteralPath $qwenPackageLicenses -Destination (Join-Path $qwenLicenseTarget $qwenPackage.Name) -Recurse -Force
         }
+        $qwenGrammarLicense = Join-Path $qwenPackage.FullName 'LICENSE'
+        if (Test-Path -LiteralPath $qwenGrammarLicense) {
+            $qwenPackageTarget = Join-Path $qwenLicenseTarget $qwenPackage.Name
+            New-Item -ItemType Directory -Path $qwenPackageTarget -Force | Out-Null
+            Copy-Item -LiteralPath $qwenGrammarLicense -Destination $qwenPackageTarget -Force
+        }
     }
 }
 if (Test-Path -LiteralPath $qwenCheck) { Remove-Item -LiteralPath $qwenCheck }
-$qwenProbe = Start-Process -FilePath (Join-Path $PSScriptRoot 'dist\QwenCodex\QwenCodex.exe') -ArgumentList ('"--check-runtime=' + $qwenCheck + '"') -PassThru
+$qwenProbe = Start-Process -FilePath (Join-Path $PSScriptRoot 'dist\QwenCodex\QwenCodex.exe') -ArgumentList ('"--check-runtime=' + $qwenCheck + '"') -WindowStyle Hidden -PassThru
 if (-not $qwenProbe.WaitForExit(20000)) {
     Stop-Process -Id $qwenProbe.Id -Force
     throw 'The executable could not load Qt before the timeout; the installer will not be created.'
@@ -52,6 +58,20 @@ if (-not $qwenProbe.WaitForExit(20000)) {
 if ($qwenProbe.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $qwenCheck)) {
     throw 'The packaged executable runtime check failed.'
 }
+$qwenCapabilities = Get-Content -LiteralPath $qwenCheck -Raw | ConvertFrom-Json
+if (-not $qwenCapabilities.grammars -or ($qwenCapabilities.grammars.PSObject.Properties.Value -contains $false)) {
+    throw 'A bundled Tree-sitter grammar failed its native runtime check.'
+}
+$qwenRepositoryCheck = Join-Path $PSScriptRoot 'tools\repository-check.json'
+if (Test-Path -LiteralPath $qwenRepositoryCheck) { Remove-Item -LiteralPath $qwenRepositoryCheck }
+$qwenRepositoryProbe = Start-Process -FilePath (Join-Path $PSScriptRoot 'dist\QwenCodex\QwenCodex.exe') -ArgumentList ('"--check-repository=' + $qwenRepositoryCheck + '"') -WindowStyle Hidden -PassThru
+if (-not $qwenRepositoryProbe.WaitForExit(20000)) {
+    Stop-Process -Id $qwenRepositoryProbe.Id -Force
+    throw 'The packaged repository fixture did not complete.'
+}
+if ($qwenRepositoryProbe.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $qwenRepositoryCheck)) { throw 'The packaged repository fixture failed.' }
+$qwenRepositoryResult = Get-Content -LiteralPath $qwenRepositoryCheck -Raw | ConvertFrom-Json
+if (-not $qwenRepositoryResult.modified -or -not $qwenRepositoryResult.restored_exactly -or $qwenRepositoryResult.index_symbols -lt 1) { throw 'Packaged index/edit/undo validation failed.' }
 $qwenCompiler = Join-Path $PSScriptRoot 'tools\InnoSetup\ISCC.exe'
 if (-not (Test-Path -LiteralPath $qwenCompiler)) {
     $qwenCompiler = (Get-Command ISCC.exe -ErrorAction Stop).Source

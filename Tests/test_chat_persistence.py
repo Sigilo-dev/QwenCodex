@@ -94,15 +94,16 @@ def test_ui_runs_two_checkpointed_blocks_and_resumes_after_undo(tmp_path, monkey
     assert all(unit["status"] == "verified" for unit in window.active_task.state["units"])
     assert "NewOne" in path.read_text() and "NewTwo" in path.read_text()
     assert len(reviews) == 2
-    applied_messages = [item["content"] for item in window.chat["messages"] if "**Changes applied**" in item["content"]]
-    assert len(applied_messages) == 2
-    assert all("1 paths affected" in text and str(path) in text for text in applied_messages)
+    applied_messages = [item for item in window.chat["messages"] if "**Completed**" in item["content"]]
+    assert len(applied_messages) == 1
+    assert "Updated 1 files" in applied_messages[0]["content"] and str(path) in applied_messages[0]["content"]
+    assert len(applied_messages[0]["version_ids"]) == 2
     window.undo_last()
     assert window.active_task.state["status"] == "paused"
     window._resume_task()
     finish()
     assert window.active_task.state["status"] == "completed"
-    assert len(reviews) == 3
+    assert len(reviews) == 4  # Undo recovered both blocks; resume reviews both again.
     window.close()
     app.processEvents()
 

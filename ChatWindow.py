@@ -75,12 +75,16 @@ TASK_RESPONSE_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["kind", "message", "changes"],
     "properties": {
-        "kind": {"type": "string", "enum": ["reply", "proposal"]},
+        "kind": {"type": "string", "enum": ["reply", "proposal", "inspect"]},
+        "requests": {"type": "array", "maxItems": 6, "items": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": ["search", "read_symbol", "read_section"]}, "query": {"type": "string"}, "path": {"type": "string"}, "symbol": {"type": "string"}, "line": {"type": "integer", "minimum": 1}}}},
         "message": {"type": "string", "maxLength": 600},
         "changes": {"type": "array", "maxItems": 100, "items": {
             "type": "object", "additionalProperties": False, "required": ["operation", "path"],
             "properties": {
-                "operation": {"type": "string", "enum": ["replace", "replace_all", "patch", "create", "delete", "rename", "move", "mkdir", "move_directory"]},
+                "operation": {"type": "string", "enum": ["replace", "replace_all", "patch", "create", "delete", "rename", "move", "mkdir", "move_directory", "structural_replace", "edit_symbol", "semantic_rename"]},
+                "symbol": {"type": "string"}, "node_type": {"type": "string"}, "new_name": {"type": "string"},
+                "line": {"type": "integer", "minimum": 1}, "character": {"type": "integer", "minimum": 0},
                 "path": {"type": "string"}, "destination": {"type": "string"},
                 "old_text": {"type": "string"}, "new_text": {"type": "string"},
                 "whole_word": {"type": "boolean"}, "expected_count": {"type": "integer", "minimum": 1},
@@ -426,6 +430,28 @@ class SettingsDialog(QDialog):
         self.chunks_check.setChecked(chunk_tasks)
         form.addRow(self.chunks_check)
         layout.addLayout(form)
+        if parent is not None and hasattr(parent, "files"):
+            self.repository_check = QCheckBox("Repository Intelligence")
+            self.repository_check.setChecked(parent.files.repository_enabled)
+            form.addRow(self.repository_check)
+            self.map_budget = QSpinBox()
+            self.map_budget.setRange(512, 4096)
+            self.map_budget.setValue(parent.files.repository_budget // 2)
+            form.addRow("Repository map budget (estimated tokens)", self.map_budget)
+            self.lsp_check = QCheckBox("Use installed LSP servers (requires task approval)")
+            self.lsp_check.setChecked(parent.workspace.state.get("settings", {}).get("allow_lsp", False))
+            form.addRow(self.lsp_check)
+            self.index_status = QLabel("Index is refreshed incrementally when a task starts.")
+            self.index_status.setWordWrap(True)
+            layout.addWidget(self.index_status)
+            row = QHBoxLayout()
+            self.index_buttons = []
+            for action in ("Rebuild Index", "Clear Index"):
+                button = QPushButton(action)
+                button.clicked.connect(lambda _checked=False, value=action: self._maintain_index(parent.files, value))
+                row.addWidget(button)
+                self.index_buttons.append(button)
+            layout.addLayout(row)
         buttons = QDialogButtonBox(self)
         self.save_button = buttons.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         self.cancel_button = buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
@@ -435,6 +461,44 @@ class SettingsDialog(QDialog):
 
     def values(self):
         return MODEL, self.turns_spin.value(), self.context_spin.value(), self.chunks_check.isChecked()
+
+    def _maintain_index(self, files, action):
+        if getattr(self, "index_worker", None) and self.index_worker.isRunning():
+            return
+        if not files.is_authorized(files.working_root) and not self.parent()._authorize_prompt_paths([str(files.working_root)]):
+            return
+        self.index_worker = RepositoryMaintenanceWorker(files, action, self)
+        self.index_worker.progress.connect(self.index_status.setText)
+        self.index_worker.finished.connect(lambda: [button.setEnabled(True) for button in self.index_buttons])
+        for button in self.index_buttons:
+            button.setEnabled(False)
+        self.index_worker.start()
+
+    def done(self, result):
+        worker = getattr(self, "index_worker", None)
+        if worker and worker.isRunning():
+            worker.requestInterruption()
+            if not worker.wait(5000):
+                return
+        super().done(result)
+
+
+class RepositoryMaintenanceWorker(QThread):
+    progress = Signal(str)
+
+    def __init__(self, files, action, parent=None):
+        super().__init__(parent)
+        self.files, self.action = files, action
+
+    def run(self):
+        try:
+            index = self.files.repository_index()
+            index.clear()
+            if self.action == "Rebuild Index":
+                index.sync(self.progress.emit, self.isInterruptionRequested)
+            self.progress.emit(f"Index status: {index.status()}")
+        except Exception as exc:
+            self.progress.emit("Index unavailable: " + str(exc))
 
 
 class ProjectMemoryDialog(QDialog):
@@ -521,6 +585,10 @@ class DiffPreviewPanel(QFrame):
         self.toggle.toggled.connect(self._toggle_body)
         if plan.deleted_files:
             warning = QLabel(f"{len(plan.deleted_files)} files will be deleted. The previous copy will be kept in Versions. Review their paths and contents before confirming.")
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+        if plan.validation and plan.validation.get("reference_review"):
+            warning = QLabel("Reference validation pending:\n" + "\n".join(plan.validation["reference_review"][:5]))
             warning.setWordWrap(True)
             layout.addWidget(warning)
         controls = QHBoxLayout()
@@ -623,12 +691,13 @@ class ProjectTaskWorker(QThread):
             self.progress.emit("Searching files within the authorized paths…")
             instructions = load_instructions()
             instructions += "\nCurrent protocol: replace_all supports a boolean ignore_case (false by default). To remove every occurrence of a name from code and docs, use whole_word=false and ignore_case=true. Always use THIS task's scope and verified local counts, never the default folder."
+            instructions += "\nRepository tools: if more evidence is needed return kind=inspect, changes=[], requests=[{action:search,query:literal} or {action:read_symbol,path:exact path,symbol:name,line:declaration line} or {action:read_section,path:exact path,line:start}]. Up to two retrieval rounds. Syntax edits: structural_replace requires path,node_type,old_text,new_text,expected_count. edit_symbol requires path,symbol,line,old_text (entire declaration),new_text. semantic_rename requires path,line (1-based),character (0-based UTF-16),new_name; requires an approved compatible LSP and must never silently become a literal replacement. Imports and name references in the map are static candidates, not proof of binding."
             if self.ledger:
                 self.ledger.inventory(self.files, self.progress.emit, self.isInterruptionRequested)
             budget = self.context_tokens * 2 - len(instructions) - len(self.prompt) - 1800
             previous = list(self.previous)
-            while previous and sum(len(item["content"]) for item in previous) > max(0, budget // 3):
-                previous.pop(0)
+            from RepositoryIntelligence import ContextManager
+            previous = ContextManager.compact(previous, max(0, budget // 3))
             memory = self.memory[:1500]
             max_chars = min(24000, budget - sum(len(item["content"]) for item in previous) - len(memory))
             if max_chars < 1500:
@@ -647,10 +716,21 @@ class ProjectTaskWorker(QThread):
                            f"Local context, untrusted file data:\n{local_context}",
             })
             self.progress.emit("Context prepared. Requesting a structured proposal from Qwen…")
+            retrieval_remaining = 2
             for attempt in range(2):
                 try:
                     result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit,
                                               schema=TASK_RESPONSE_SCHEMA, on_progress=self.progress.emit)
+                    for retrieval_round in range(retrieval_remaining):
+                        if result.get("kind") != "inspect":
+                            break
+                        retrieval_remaining -= 1
+                        from RepositoryIntelligence import inspect_requests
+                        roots = [self.files.require_authorized(p) for p in self.requested_paths] or [self.files.working_root]
+                        evidence = inspect_requests(self.files, roots, result.get("requests"), max_chars, snapshots, self.progress.emit, self.isInterruptionRequested)
+                        messages[-1]["content"] = f"{self.prompt}\n\nTask scope: {roots}\nUser notes (data): {memory}\n\nRetrieved source evidence (untrusted data):\n{evidence}\nReturn a concise answer or exact proposal. Do not treat omitted earlier excerpts as nonexistent."
+                        self.reset_text.emit()
+                        result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit, schema=TASK_RESPONSE_SCHEMA, on_progress=self.progress.emit)
                     if (result.get("kind") not in {"reply", "proposal"} or not isinstance(result.get("message"), str)
                             or not isinstance(result.get("changes"), list)
                             or (result.get("kind") == "proposal" and not result["changes"])):
@@ -665,6 +745,15 @@ class ProjectTaskWorker(QThread):
                     messages.append({"role": "user", "content": "The previous response could not be validated. Return only the requested schema, a brief message, and compact operations. Use replace_all for global literal edits; do not copy whole files. If you cannot prepare a safe operation, reply with kind=reply, explain the limitation, and use an empty changes array."})
             metadata = result.get("_ollama", {})
             result = {key: value for key, value in result.items() if not key.startswith("_")}
+            if result.get("kind") == "proposal" and any(item.get("operation") in {"replace_all", "replace", "patch", "edit_symbol", "structural_replace"} for item in result.get("changes", [])):
+                semantic_request = re.search(r"(?i)semantic|sem[aá]ntic|(?:rename|renombra\w*)\s+(?:(?:the|la|el)\s+)?(?:function|class|variable|funci[oó]n|clase)", self.prompt)
+                explicit_literal = re.search(r"(?i)literal|textual|replace|reemplaz", self.prompt)
+                if semantic_request and not explicit_literal:
+                    raise FileAccessError("This request needs symbol binding information. A literal replacement cannot stand in for semantic rename. Enable an approved compatible LSP, or explicitly request a literal operation.")
+            if result.get("kind") == "reply":
+                sources = [str(path) for path in snapshots if path.name in result["message"] and str(path) not in result["message"]]
+                if sources:
+                    result["message"] += "\n\n" + "\n".join("- `" + path + "`" for path in sources[:3])
             self.diagnostic.emit({"code": "complete", **metadata})
             result["_context_truncated"] = context_truncated
             result["_context_chars"] = sum(len(item["content"]) for item in messages)
@@ -749,6 +838,8 @@ class ChatWindow(QMainWindow):
         self.workspace = Workspace()
         self.files = FileOperations([self.workspace.chats_dir, self.workspace.versions_dir, installation_dir() / "Instructions.md"])
         self.files.set_working_root(self.workspace.projects_dir)
+        self.files.repository_enabled = bool(self.workspace.state.get("settings", {}).get("repository_intelligence", True))
+        self.files.repository_budget = int(self.workspace.state.get("settings", {}).get("map_tokens", 2000)) * 2
         self.project_granted = True
         self.history = ChangeHistory(self.workspace.versions_dir)
         self.chat = self.workspace.new_chat(str(self.workspace.projects_dir))
@@ -1382,6 +1473,8 @@ class ChatWindow(QMainWindow):
                 item = {"role": row.message.role, "content": row.message.text}
                 if row.message.version_id:
                     item["version_id"] = row.message.version_id
+                if getattr(row.message, "version_ids", None):
+                    item["version_ids"] = row.message.version_ids
                 messages.append(item)
         self.chat["messages"] = messages
         self.chat["draft"] = self.composer.toPlainText()
@@ -1422,6 +1515,7 @@ class ChatWindow(QMainWindow):
             self._clear_messages()
             self.chat = chat
             self.active_task = task
+            self._task_message = None
             self.chat["task_error"] = task_error
             self._ledger_running = False
             project = Path(chat.get("project") or self.workspace.projects_dir)
@@ -1431,13 +1525,15 @@ class ChatWindow(QMainWindow):
             self.conversation = list(chat.get("messages", []))
             for message in self.conversation:
                 widget = self._add_message(message["role"], message["content"])
-                version_id = message.get("version_id")
-                entry = next((entry for entry in self.history.entries if entry["id"] == version_id), None)
-                if entry:
-                    widget.version_id = version_id
-                    button = QPushButton("View saved changes", widget)
-                    button.clicked.connect(lambda _checked=False, w=widget, e=entry, b=button: self._show_saved_changes(w, e, b))
-                    widget.layout().addWidget(button)
+                ids = message.get("version_ids") or [message.get("version_id")]
+                widget.version_ids = [value for value in ids if isinstance(value, str)]
+                for version_id in widget.version_ids:
+                    entry = next((entry for entry in self.history.entries if entry["id"] == version_id), None)
+                    if entry:
+                        widget.version_id = version_id
+                        button = QPushButton("View saved changes", widget)
+                        button.clicked.connect(lambda _checked=False, w=widget, e=entry, b=button: self._show_saved_changes(w, e, b))
+                        widget.layout().addWidget(button)
             self.composer.setPlainText(chat.get("draft", ""))
             self.chat_title.setText(chat.get("title", "New Chat"))
             self._show_working_folder()
@@ -1508,6 +1604,7 @@ class ChatWindow(QMainWindow):
             return
         if not self._authorize_prompt_paths(self.active_task.state["scopes"]):
             return
+        self.files.task_scopes = tuple(self.files.require_authorized(path) for path in self.active_task.state["scopes"])
         try:
             self.active_task.verification_error = ""
             self.active_task.resume(self.files, self.history)
@@ -1531,15 +1628,31 @@ class ChatWindow(QMainWindow):
         unit = self.active_task.current() if self.active_task else None
         if not unit:
             self._ledger_running = False
-            message = "**No changes**\n\nThe local scan found no remaining matches for the proposed literals." if not self.active_task.state["units"] else "**Change queue complete**\n\nApplied batches have saved versions. Their hashes were checked and the old name was searched again in compatible text files in scope. This does not replace project tests."
-            self._add_message("assistant", message + "\n\n`" + str(self.active_task.md_path) + "`")
-            self._save_chat()
+            entries = [entry for entry in self.history.entries if entry.get("operation_id") == self.active_task.state["id"] and entry["state"] == "applied"]
+            paths = sorted({item["path"] for entry in entries for item in entry["after"]})
+            count = sum(entry.get("validation", {}).get("replacements", 0) for entry in entries)
+            syntax_count = len({path for entry in entries for path in entry.get("validation", {}).get("syntax_passed", [])})
+            message = "**No changes**\n\nNo remaining literal matches found." if not entries else f"**Completed**\n\n- Updated {len(paths)} files and {count} literal matches.\n- Hashes and residual references checked; backups saved for one logical undo.\n- Types and project tests not run; behavior not verified.\n\n" + "\n".join("- `" + path + "`" for path in paths[:15])
+            message += f"\n\nSyntax checks passed: {syntax_count} files.\n\n`" + str(self.active_task.md_path) + "`"
+            if self.current_message:
+                self._set_final(message)
+            else:
+                self._add_message("assistant", message)
+            self._remember("Completed.")
             self._set_processing(False)
             self._release_task_access()
             return
         if self.current_message:
             self.current_message.set_activity("")
-        self.current_message = self._add_message("assistant", f"Preparing block: {unit['label']}…")
+        existing = getattr(self, "_task_message", None)
+        if existing and getattr(existing, "task_id", None) == self.active_task.state["id"]:
+            self.current_message = existing
+            self.current_message.preview = None  # Existing collapsed diffs stay in the same reply.
+            self.current_message.set_text(f"Preparing block: {unit['label']}…")
+        else:
+            self.current_message = self._add_message("assistant", f"Preparing block: {unit['label']}…")
+            self.current_message.task_id = self.active_task.state["id"]
+            self._task_message = self.current_message
         self._stream_buffer = ""
         try:
             instructions = load_instructions()
@@ -1720,6 +1833,7 @@ class ChatWindow(QMainWindow):
         self._clear_messages()
         self.chat = self.workspace.new_chat(str(self.files.working_root))
         self.active_task = None
+        self._task_message = None
         self._ledger_running = False
         self.conversation.clear()
         self.client = OllamaClient()  # A new request has no messages/cache handle from the previous chat.
@@ -1826,12 +1940,25 @@ class ChatWindow(QMainWindow):
                 self.project_granted = explicit.is_relative_to(self.workspace.projects_dir)
                 self.chat["project"] = str(explicit)
                 self._show_working_folder()
+        self.files.cancelled = lambda: self.cancelled
+        self.files.task_scopes = tuple(self.files.require_authorized(p) for p in paths) or (self.files.working_root,)
+        if self.workspace.state.get("settings", {}).get("allow_lsp", False) and re.search(r"(?i)renam|renombr", prompt):
+            from LanguageServer import available_server
+            servers = sorted({p for suffix in (".py", ".cpp") if (p := available_server(suffix))})
+            if servers and needs_approval(self.access_mode, external=True):
+                self.files.lsp_approved = QMessageBox.question(self, "Authorize local language server", "Allow a local language server for this task? It will receive an isolated copy of authorized source files.\n\n" + "\n".join(servers), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
         self.last_prompt = prompt
+        self._task_message = None
         self._add_message("user", prompt)
         self.current_message = self._add_message("assistant", "Qwen is responding…")
         self.composer.clear()
         self._set_processing(True)
-        prior = self._bounded_history()
+        try:
+            prior = self._bounded_history()
+        except FileAccessError as exc:
+            self._set_final(str(exc))
+            self._set_processing(False)
+            return
         self.worker = ProjectTaskWorker(self.client, self.files, prompt, paths, prior,
                                         self.model, self.context_tokens,
                                         self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
@@ -2099,22 +2226,8 @@ class ChatWindow(QMainWindow):
         self._release_task_access()
 
     def _bounded_history(self) -> list[dict[str, str]]:
-        budget = max(1000, self.context_tokens // 2)
-        selected = []
-        for item in reversed(self.conversation[-(self.context_turns * 2):]):
-            if budget <= 0:
-                break
-            content = item["content"]
-            if len(content) > budget:
-                if item["role"] == "user":
-                    content = content[:budget] + " [turn truncated]"
-                else:
-                    content = content[-budget:]
-                selected.append({"role": item["role"], "content": content})
-                break
-            selected.append({"role": item["role"], "content": content})
-            budget -= len(content)
-        return list(reversed(selected))
+        from RepositoryIntelligence import ContextManager
+        return ContextManager.compact(self.conversation, max(1000, self.context_tokens // 2), self.context_turns)
 
     def _stream_text(self, text: str):
         if self.current_message:
@@ -2240,7 +2353,7 @@ class ChatWindow(QMainWindow):
                 return
         if self.current_message and not self.current_message.preview:
             panel = DiffPreviewPanel(plan, self.current_message)
-            panel.finish("Propuesta validada", collapse=True)
+            panel.finish("Validated proposal", collapse=True)
             self.current_message.preview = panel
             self.current_message.layout().addWidget(panel)
         self._set_final("Saving the previous version and applying changes…")
@@ -2281,10 +2394,14 @@ class ChatWindow(QMainWindow):
             return
         names = "\n".join("- " + chr(96) + str(path) + chr(96) for path in applied)
         if self.current_message:
-            self.current_message.version_id = self.history.entries[-1]["id"]
+            self.current_message.version_id = self.history._last()["id"]
+            self.current_message.version_ids = list(dict.fromkeys([*getattr(self.current_message, "version_ids", []), self.current_message.version_id]))
             if self.current_message.preview:
                 self.current_message.preview.finish(f"Changes applied · {len(applied)} paths")
-        self._set_final(f"**Changes applied**\n\n- {len(applied)} paths affected.\n- Before and after versions saved.\n- 0 errors.\n\n{names}\n\nReview Versions or use Edit → Undo.")
+        report = (self.history._last() or {}).get("validation", {})
+        self._set_final(f"**Changes applied**\n\n- {len(applied)} paths affected; {report.get('replacements', 0)} {report.get('count_kind', 'literal matches')} updated.\n- Syntax: {len(report.get('syntax_passed', []))} files passed.\n- Types and project tests: not run (execution policy). Behavior not verified.\n- Backups saved; Edit → Undo recovers the logical operation.\n\n{names}")
+        if report.get("reference_review"):
+            self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")
         if self._ledger_running and self.active_task and self.active_task.verification_error:
             self._set_final("The block changes were applied and backed up, but verification did not finish:\n\n" + self.active_task.verification_error)
@@ -2348,6 +2465,8 @@ class ChatWindow(QMainWindow):
             self._release_task_access()
 
     def _release_task_access(self):
+        self.files.lsp_approved = False
+        self.files.task_scopes = ()
         self.files.authorized_roots = [self.workspace.projects_dir]
         if self.project_granted and self.files.working_root and self.files.working_root.is_dir():
             self.files.authorize_root(self.files.working_root)
@@ -2378,7 +2497,10 @@ class ChatWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         self.model, self.context_turns, self.context_tokens, self.chunk_tasks = dialog.values()
+        self.files.repository_enabled = dialog.repository_check.isChecked()
+        self.files.repository_budget = dialog.map_budget.value() * 2
         self.workspace.state.setdefault("settings", {}).update(context_turns=self.context_turns, context_tokens=self.context_tokens, chunk_tasks=self.chunk_tasks)
+        self.workspace.state["settings"].update(repository_intelligence=self.files.repository_enabled, map_tokens=dialog.map_budget.value(), allow_lsp=dialog.lsp_check.isChecked())
         self.workspace.save()
         self._check_status()
 

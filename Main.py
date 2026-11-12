@@ -20,8 +20,27 @@ def main() -> int:
         QFontDatabase.addApplicationFont(str(font_path))
     check = next((value.split("=", 1)[1] for value in sys.argv if value.startswith("--check-runtime=")), None)
     if check:
-        save_json(Path(check), {"qtwidgets": True, "model": MODEL})
+        from RepositoryIntelligence import runtime_capabilities
+        save_json(Path(check), {"qtwidgets": True, "model": MODEL, **runtime_capabilities()})
         return 0
+    repository_check = next((value.split("=", 1)[1] for value in sys.argv if value.startswith("--check-repository=")), None)
+    if repository_check:
+        from RepositoryIntelligence import packaged_smoke_check
+        save_json(Path(repository_check), packaged_smoke_check())
+        return 0
+    ollama_check = next((value.split("=", 1)[1] for value in sys.argv if value.startswith("--check-ollama=")), None)
+    if ollama_check:
+        from OllamaClient import OllamaClient
+        try:
+            client = OllamaClient()
+            models = client.check()
+            response = client.chat([{"role": "user", "content": "Return JSON with message set to local ready."}], MODEL, 8192,
+                                   schema={"type": "object", "required": ["message"], "properties": {"message": {"type": "string"}}})
+            save_json(Path(ollama_check), {"models": models, "response": response})
+            return 0
+        except Exception as exc:
+            save_json(Path(ollama_check), {"error": str(exc)})
+            return 1
     app.setApplicationName("Qwen Codex")
     app.setOrganizationName("QwenLocal")
     app.setOrganizationDomain("localhost")

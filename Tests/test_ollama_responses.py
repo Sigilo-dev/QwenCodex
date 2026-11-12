@@ -94,7 +94,7 @@ def test_worker_retries_once_and_prepares_local_bulk_diff_without_writing(tmp_pa
             }]}
 
     client = Client()
-    worker = ProjectTaskWorker(client, files, "Renombra la función OldName por NewName", [], [], "local", 8192)
+    worker = ProjectTaskWorker(client, files, "Reemplaza OldName por NewName de forma literal", [], [], "local", 8192)
     results, errors, resets, progress = [], [], [], []
     worker.completed.connect(results.append)
     worker.failed.connect(errors.append)

@@ -1,5 +1,7 @@
 # Seguridad del arnés local
 
+La ampliación de Repository Intelligence, sus comprobaciones de alcance en ejecución, los parsers, el caché SQLite y el LSP opcional con autorización están documentados en [RepositoryIntelligence.md](RepositoryIntelligence.md). No se incorporaron filtros de contenido ni servicios de moderación. Los comandos de pruebas y validación de tipos del proyecto siguen sin ejecutarse automáticamente con la política actual.
+
 Esta es una revisión de diseño y de controles con pruebas locales; no es una auditoría independiente ni una garantía de aislamiento del sistema operativo.
 
 ## Referencias revisadas

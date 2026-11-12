@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterable
 
 SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml",".lock",".mjs",".cjs",".ndjson",".jsonl",".sh",".cpp",".h",".swift",".mdc",".svg",".tsv"}
-EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime"}
+EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".cache", "coverage"}
 MAX_FILE_BYTES = 64_000_000
 SUPPORTED_NAMES = {"license", "licence", "notice", "authors", "readme", "changelog", "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
 SENSITIVE_PATTERNS = {
@@ -40,6 +40,9 @@ class PreparedChanges:
     directory_operation: dict | None = None
     deleted_files: tuple[Path, ...] = ()
     bulk: bool = False
+    operation_id: str | None = None
+    validation: dict | None = None
+    task_scopes: tuple[Path, ...] = ()
 
 
 def is_link(path: Path) -> bool:
@@ -143,6 +146,16 @@ class FileOperations:
         self.working_root: Path | None = None
         self.authorized_roots: list[Path] = []
         self.protected_roots = [Path(path).resolve() for path in protected_roots]
+        self.repository_enabled = False
+        self.repository_storage = None
+        self.repository_budget = 4000
+        self.lsp_approved = False
+        self.cancelled = lambda: False
+        self.task_scopes = ()
+
+    def repository_index(self, roots=None):
+        from RepositoryIntelligence import RepositoryIndex
+        return RepositoryIndex(self, roots or [self.working_root], self.repository_storage)
 
     @staticmethod
     def _is_within(path: Path, root: Path) -> bool:
@@ -254,9 +267,11 @@ class FileOperations:
                     yield safe_root
                 continue
             for current, dirs, files in os.walk(safe_root, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not is_link(Path(current) / d)]
+                dirs[:] = [d for d in dirs if d.casefold() not in {name.casefold() for name in EXCLUDED_DIRS} and not is_link(Path(current) / d)]
                 for name in files:
                     path = Path(current) / name
+                    if is_link(path):
+                        continue
                     if path.suffix.lower() not in SUPPORTED_EXTENSIONS and path.name.casefold() not in SUPPORTED_NAMES:
                         continue
                     try:
@@ -267,6 +282,16 @@ class FileOperations:
                             yield resolved
                     except (OSError, FileAccessError):
                         continue
+
+    def iter_directories(self, roots):
+        excluded = {name.casefold() for name in EXCLUDED_DIRS}
+        for root in roots:
+            safe = self.require_authorized(root)
+            if not safe.is_dir():
+                continue
+            for current, dirs, _ in os.walk(safe, followlinks=False):
+                dirs[:] = [name for name in dirs if name.casefold() not in excluded and not is_link(Path(current) / name)]
+                yield self.require_authorized(current)
 
     @staticmethod
     def _literal_to_replace(prompt: str) -> str | None:
@@ -335,6 +360,9 @@ class FileOperations:
         return total, "\n".join(findings[:max_lines]), len(findings) > max_lines
 
     def build_context(self, prompt: str, requested_paths=(), max_chars=24000, on_progress=None, snapshots=None) -> str:
+        if self.repository_enabled and not self._literal_to_replace(prompt) and not re.search(r"(?i)anonimiz|anonym|token|correo|phone|sensitive|secret", prompt):
+            return self.repository_index([self.require_authorized(p) for p in requested_paths] or None).context(
+                prompt, max_chars, snapshots if snapshots is not None else {}, on_progress or (lambda text: None), self.cancelled)
         def read_local(path):
             raw = self.read_bytes(path)
             if snapshots is not None:
@@ -537,6 +565,18 @@ class FileOperations:
             raise FileAccessError(f"Cannot write inside a folder that is a symbolic link: {path.parent}")
 
     def prepare_changes(self, changes: list[dict], label="Proposed changes", on_progress=None) -> PreparedChanges:
+        from RepositoryIntelligence import expand_operations, validate_syntax
+        kinds = set()
+        if isinstance(changes, list) and all(isinstance(item, dict) for item in changes):
+            kinds = {item.get("operation") for item in changes}
+            changes = [{key: value for key, value in item.items() if not key.startswith("_")} for item in changes]
+            changes = expand_operations(self, changes)
+            for item in changes:
+                for field in ("path", "destination"):
+                    if field in item and self.task_scopes:
+                        path = self._model_path(item[field])
+                        if not any(path == root or root.is_dir() and path.is_relative_to(root) for root in self.task_scopes):
+                            raise FileAccessError(f"Operation exceeds this task's selected scope: {path}")
         if not isinstance(changes, list) or not changes:
             raise FileAccessError("The proposal contains no changes.")
         if len(changes) > 100:
@@ -549,8 +589,13 @@ class FileOperations:
             if op in {"mkdir", "move_directory"} or (op in {"rename", "move"} and source.is_dir()):
                 if len(changes) != 1:
                     raise FileAccessError("Move or create one folder per proposal. Edit its files in a separate task.")
-                return self._prepare_directory(item, label)
+                plan = self._prepare_directory(item, label)
+                plan.task_scopes = tuple(self.task_scopes)
+                if item["operation"] != "mkdir":
+                    plan.validation = {"reference_review": ["Folder references/imports require review; no semantic import rewrite was performed."], "syntax_passed": []}
+                return plan
         paths, before, virtual = {}, {}, {}
+        replacements = 0
         deletions, bulk = [], False
         def key(path): return str(path).casefold()
         def register(raw, allow_missing=False):
@@ -611,6 +656,7 @@ class FileOperations:
                 if not total or (expected is not None and (type(expected) is not int or total != expected)):
                     raise FileAccessError(f"Bulk replacement found {total} matches; the batch does not match the expected count.")
                 bulk = True
+                replacements += total
             elif op == "delete":
                 k, path = register(item.get("path", ""))
                 expected = item.get("expected_sha256")
@@ -637,6 +683,7 @@ class FileOperations:
                     if not isinstance(expected, int) or expected < 1 or count != expected:
                         raise FileAccessError(f"Conflict in {path}: expected {expected} match(es), found {count}.")
                     text = text.replace(old, new)
+                    replacements += count
                 virtual[k] = encode_text(text, doc.encoding, doc.newline)
 
             elif op == "create":
@@ -681,8 +728,34 @@ class FileOperations:
         before = {path: before[path] for path in after}
         if len(after) > 200:
             raise FileAccessError("Too many affected paths. Split the task; no changes were applied.")
+        validation = validate_syntax(before, after)
+        validation["replacements"] = replacements
+        validation["count_kind"] = "literal matches"
+        if "semantic_rename" in kinds:
+            validation["replacements"] = sum(item.get("_lsp_edit_count", 0) for item in changes)
+            validation["count_kind"] = "LSP text edits"
+        elif kinds & {"structural_replace", "edit_symbol"}:
+            validation["count_kind"] = "syntax node edits"
+        if self.repository_enabled:
+            from RepositoryIntelligence import CodeSearch
+            pending_references = []
+            for item in changes:
+                if item.get("operation") not in {"rename", "move"}:
+                    continue
+                source, destination = self._model_path(item["path"]), self._model_path(item["destination"])
+                hits = CodeSearch(self).search([source.name, source.stem], self.task_scopes or [self.working_root], limit=30, cancelled=self.cancelled)
+                for hit in hits:
+                    candidate = Path(hit["path"])
+                    if candidate in {source, destination}:
+                        continue
+                    result = after.get(candidate)
+                    if candidate in after and (result is None or source.stem not in decode_text(result).text):
+                        continue
+                    pending_references.append(f"{candidate}:{hit['line']} (lexical path/name reference)")
+            if pending_references:
+                validation["reference_review"] = list(dict.fromkeys(pending_references))[:10]
         return PreparedChanges(before, after, hashes, self._make_diffs(before, after), label,
-                               deleted_files=tuple(deletions), bulk=bulk)
+                               deleted_files=tuple(deletions), bulk=bulk, validation=validation, task_scopes=tuple(self.task_scopes))
 
     def _prepare_directory(self, item: dict, label: str) -> PreparedChanges:
         source = self._model_path(item.get("path", ""))
@@ -743,6 +816,13 @@ class FileOperations:
                 temporary.unlink(missing_ok=True)
 
     def apply_changes(self, plan: PreparedChanges, history, on_progress=None):
+        scoped_paths = list(plan.after)
+        if plan.directory_operation:
+            scoped_paths.extend(Path(plan.directory_operation[key]) for key in ("path", "destination") if key in plan.directory_operation)
+        for path in scoped_paths:
+            resolved = self.require_authorized(path)
+            if plan.task_scopes and not any(resolved == root or root.is_dir() and resolved.is_relative_to(root) for root in plan.task_scopes):
+                raise FileAccessError(f"Execution exceeds the task scope: {path}")
         if on_progress:
             on_progress("Checking that files have not changed since the preview…")
         if history.pending:
@@ -766,7 +846,11 @@ class FileOperations:
         if on_progress:
             on_progress(f"Saving before and after versions for {len(plan.after)} paths…")
         entry = history.stage(plan.label, plan.before, plan.after)
+        if plan.operation_id:
+            entry["operation_id"] = plan.operation_id
+            history._save()
         mutated = False
+        touched = set()
         try:
             for path, expected in plan.expected_hashes.items():
                 self.require_authorized(path)
@@ -777,15 +861,36 @@ class FileOperations:
             if on_progress:
                 on_progress("Backups saved. Applying the validated batch…")
             for path, data in plan.after.items():
+                self.require_authorized(path)
                 if data is not None:
+                    actual = sha256(path.read_bytes()) if path.is_file() else None
+                    if actual != plan.expected_hashes[path]:
+                        raise FileAccessError(f"Concurrent edit detected before writing: {path}")
+                    touched.add(path)
                     self._atomic_write(path, data)
             for path, data in plan.after.items():
                 if data is None:
+                    self.require_authorized(path)
+                    actual = sha256(path.read_bytes()) if path.is_file() else None
+                    if actual != plan.expected_hashes[path]:
+                        raise FileAccessError(f"Concurrent edit detected before deletion: {path}")
+                    touched.add(path)
                     path.unlink(missing_ok=True)
+            for path, data in plan.after.items():
+                self.require_authorized(path)
+                if (data is None and path.exists()) or (data is not None and (not path.is_file() or sha256(path.read_bytes()) != sha256(data))):
+                    raise FileAccessError(f"Written content failed verification: {path}")
+            entry["validation"] = plan.validation or {"syntax_passed": [], "types": "not run", "tests": "not run", "behavior": "not verified"}
             history.commit(entry)
         except Exception:
             if mutated:
-                self._restore(plan.before, plan.after)
+                for path in touched:
+                    self.require_authorized(path)
+                    actual = sha256(path.read_bytes()) if path.is_file() else None
+                    target = sha256(plan.after[path]) if plan.after[path] is not None else None
+                    if path.is_dir() or actual not in {plan.expected_hashes[path], target}:
+                        raise FileAccessError(f"Rollback needs manual recovery; an unrelated edit was preserved: {path}")
+                self._restore({path: plan.before[path] for path in touched}, {path: plan.after[path] for path in touched})
             history.abort(entry)
             raise
         return plan.after
@@ -801,6 +906,8 @@ class FileOperations:
         elif destination.exists() or tree_fingerprint(source) != operation["fingerprint"]:
             raise FileAccessError("The folder changed after preview.")
         entry = history.stage_directory(plan.label, operation)
+        entry["validation"] = plan.validation or {}
+        history._save()
         applied = False
         try:
             if operation["operation"] == "mkdir":

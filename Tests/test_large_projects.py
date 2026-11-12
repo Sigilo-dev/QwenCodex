@@ -56,8 +56,8 @@ def test_large_global_rename_is_bounded_and_all_batches_are_reversible(tmp_path)
     assert all(path.read_bytes() == b"BendTextFlow BendTextFlow BendTextFlow BendTextFlowSuffix\r\n" for path in originals)
     assert excluded.read_bytes() == b"Pretext"
     assert len(history.entries) == 10
-    for _ in range(10):
-        files.undo(history)
+    files.undo(history)
+    assert not history.can_undo  # All ten batches form one recoverable operation.
     assert all(path.read_bytes() == content for path, content in originals.items())
 
 
@@ -102,7 +102,7 @@ def test_large_ndjson_is_a_separate_reversible_batch(tmp_path):
         ledger.complete_current(files, history)
     assert path.read_bytes() == original.replace(b"Pretext", b"BendTextFlow")
     files.undo(history)
-    files.undo(history)
+    assert not history.can_undo
     assert path.read_bytes() == original
 
 

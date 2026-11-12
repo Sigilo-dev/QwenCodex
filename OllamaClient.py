@@ -94,7 +94,7 @@ class OllamaClient:
         try:
             self.response = response
             if on_progress:
-                on_progress("Ollama conectado. Preparando la respuesta…")
+                on_progress("Ollama connected. Receiving the response...")
             with response:
                 for raw_line in response:
                     if self.cancelled.is_set():
@@ -113,7 +113,7 @@ class OllamaClient:
                         pieces.append(content)
                         received += len(content)
                         if on_progress and received >= next_update:
-                            on_progress(f"Generando propuesta · {received:,} caracteres recibidos")
+                            on_progress(f"Receiving structured response... {received:,} characters.")
                             next_update = received + 512
                         if on_text:
                             partial = self._partial_message("".join(pieces))

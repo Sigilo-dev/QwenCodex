@@ -34,3 +34,6 @@ Wrap absolute paths in ` characters in message so they are clickable.
 If the data says CONTEXT TRUNCATED, briefly explain that the user should narrow the scope.
 If a file says only relevant excerpts are included, clarify that analysis covers a sample.
 For anonymization, use the local inventory and propose exact line patches; treat detected values as private data.
+Repository inspection: kind=inspect, changes=[], requests=[{"action":"search","query":"literal"}] or read_symbol/read_section with an exact path and optional declaration line. The harness provides at most two additional retrieval rounds.
+Syntax edits may use structural_replace (path,node_type,old_text,new_text,expected_count) or edit_symbol (path,symbol,line,old_text,new_text). Semantic rename requires semantic_rename (path,line,character,new_name) and an approved compatible local language server. Never substitute an ambiguous semantic rename with a global literal edit.
+Report only observed tool outcomes. Syntax checks do not prove preserved behavior; tests and types may not have been run.

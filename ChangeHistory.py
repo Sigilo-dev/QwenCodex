@@ -106,7 +106,41 @@ class ChangeHistory:
         if "directory" in entry:
             operation = entry["directory"]
             return list(dict.fromkeys([operation["path"], operation.get("destination", operation["path"])]))
-        return list(dict.fromkeys(item["path"] for item in entry["after"]))
+        return list(dict.fromkeys(item["path"] for member in self._group_entries(entry) for item in member["after"]))
+
+    def _group_entries(self, entry):
+        identity = entry.get("operation_id")
+        if not identity:
+            return [entry]
+        result = []
+        for member in self.entries:
+            if member["state"] != "applied":
+                continue
+            if member.get("operation_id") != identity or "directory" in member:
+                break
+            result.append(member)
+        return list(reversed(result))
+
+    def _undo_group(self, entries, restore_callback):
+        initial, latest = {}, {}
+        for member in entries:
+            for item in member["before"]:
+                initial.setdefault(item["path"], item)
+            for item in member["after"]:
+                latest[item["path"]] = item["sha256"]
+        for raw, expected in latest.items():
+            path = Path(raw)
+            if path.is_dir() or (sha256(path.read_bytes()) if path.is_file() else None) != expected:
+                raise RuntimeError(f"A file in the logical operation changed: {path}")
+        coordinator = entries[-1]
+        coordinator.update(state="undoing", undo_group=[member["id"] for member in entries],
+                           group_before=list(initial.values()), group_after=latest)
+        self._save()
+        restore_callback({Path(raw): self._backup_bytes(item) for raw, item in initial.items()}, {Path(raw): None for raw in latest})
+        for member in entries:
+            member["state"] = "undone"
+        self._save()
+        return coordinator["label"]
 
     def _backup_bytes(self, item):
         backup = item.get("backup")
@@ -124,6 +158,9 @@ class ChangeHistory:
         if not self.can_undo:
             raise RuntimeError("There are no changes to undo or recovery is pending.")
         entry = self._last()
+        group = self._group_entries(entry)
+        if len(group) > 1:
+            return self._undo_group(group, restore_callback)
         if "directory" in entry:
             if directory_callback is None:
                 raise RuntimeError("Folder validation is missing.")
@@ -152,6 +189,18 @@ class ChangeHistory:
     def recover(self, files):
         """Recover only known before/after states, never overwrite unrelated changes."""
         for entry in self.pending:
+            if entry.get("undo_group"):
+                for item in entry["group_before"]:
+                    path = files.require_authorized(item["path"])
+                    actual = sha256(path.read_bytes()) if path.is_file() else None
+                    if path.is_dir() or actual not in {item["sha256"], entry["group_after"][item["path"]]}:
+                        raise RuntimeError(f"An unrelated edit blocks logical recovery: {path}")
+                files._restore({files.require_authorized(item["path"]): self._backup_bytes(item) for item in entry["group_before"]}, {})
+                for member in self._manifest["entries"]:
+                    if member["id"] in entry["undo_group"]:
+                        member["state"] = "undone"
+                self._save()
+                continue
             if "directory" in entry:
                 operation = entry["directory"]
                 source = files.require_authorized(operation["path"])
