@@ -1,0 +1,100 @@
+QMainWindow, QWidget {
+    background-color: #202123;
+    color: #ececf1;
+    font-family: "Segoe UI", "Arial";
+    font-size: 10pt;
+}
+#header {
+    background-color: #17181a;
+    border-bottom: 1px solid #34363a;
+}
+#appTitle {
+    color: #f4f4f5;
+    font-size: 13pt;
+    font-weight: 600;
+}
+#folderLabel { color: #a6a7ab; font-size: 9pt; }
+#statusOnline { color: #62c789; font-size: 9pt; }
+#statusOffline { color: #ef7777; font-size: 9pt; }
+#statusMissingModel { color: #e8bd65; font-size: 9pt; }
+QPushButton {
+    background-color: #2b2d31;
+    color: #e7e7eb;
+    border: 1px solid #42444a;
+    border-radius: 8px;
+    padding: 7px 12px;
+}
+QPushButton:hover { background-color: #383a40; }
+QPushButton:pressed { background-color: #454850; }
+QPushButton:disabled {
+    background-color: #26272a;
+    color: #74767d;
+    border-color: #34363a;
+}
+#sendButton {
+    background-color: #f4f4f5;
+    color: #17181a;
+    border: 0;
+    border-radius: 17px;
+    font-weight: 600;
+    padding: 8px 17px;
+}
+#sendButton:hover { background-color: #d9d9dc; }
+#sendButton:disabled { background-color: #5a5b60; color: #aaaab0; }
+#conversationScroll, #composerPanel { background-color: #202123; }
+#emptyState {
+    color: #e7e7eb;
+    font-size: 23pt;
+    font-weight: 500;
+    padding: 130px 20px;
+}
+#userMessage {
+    background-color: #303136;
+    border: 1px solid #3a3b41;
+    border-radius: 18px;
+}
+#assistantMessage { background-color: transparent; border: 0; }
+#messageRole { color: #a8abb2; font-size: 9pt; font-weight: 600; }
+QTextBrowser {
+    background: transparent;
+    color: #ececf1;
+    border: 0;
+    selection-background-color: #565966;
+}
+#composer {
+    background-color: #2b2d31;
+    color: #f2f2f3;
+    border: 1px solid #45474d;
+    border-radius: 16px;
+    padding: 13px 15px;
+    font-size: 11pt;
+}
+#composer:focus { border-color: #6e7078; }
+QPlainTextEdit {
+    background-color: #191a1c;
+    color: #e8e8eb;
+    border: 1px solid #41434a;
+    border-radius: 8px;
+    padding: 10px;
+    selection-background-color: #565966;
+}
+#dialogTitle { color: #f4f4f5; font-size: 12pt; font-weight: 600; }
+QDialog { background-color: #202123; }
+QLineEdit, QSpinBox {
+    background-color: #2b2d31;
+    color: #f2f2f3;
+    border: 1px solid #45474d;
+    border-radius: 7px;
+    padding: 7px;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #50525a;
+    border-radius: 5px;
+    min-height: 25px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
