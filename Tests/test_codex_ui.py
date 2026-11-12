@@ -66,6 +66,9 @@ def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, mon
     assert not hasattr(window, "projects_list")
     assert window.new_chat_button.text() == "New Chat"
     assert window.header_new_chat_button.toolTip() == "New Chat (Ctrl+N)"
+    assert not window.minimize_button.icon().isNull()
+    assert window.close_window_button.objectName() == "windowCloseButton"
+    assert "QToolButton#windowCloseButton {\n    background: transparent;\n    border: 0;" in ui.ChatWindow._load_styles()
     assert window.versions_button.text() == "Versions"
     assert window.tasks_button.text() == "Plan by blocks"
     assert window.settings_button.text() == "Context settings"

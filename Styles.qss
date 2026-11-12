@@ -19,7 +19,17 @@ QToolButton#appMenuButton {
 }
 QToolButton#appMenuButton:hover { background: #292929; color: #f2f2f2; }
 QToolButton#appMenuButton::menu-indicator { image: none; width: 0; }
-QToolButton#windowCloseButton:hover { background: #c42b1c; border-radius: 7px; }
+QToolButton#windowCloseButton {
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    min-width: 32px;
+    max-width: 32px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0;
+}
+QToolButton#windowCloseButton:hover { background: #c42b1c; }
 QToolButton#windowCloseButton:hover:pressed { background: #9b2117; }
 #resizeGrip { background: transparent; }
 #sidebar { background: #101010; border-right: 1px solid #242424; }

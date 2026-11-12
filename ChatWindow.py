@@ -786,7 +786,7 @@ class ChatWindow(QMainWindow):
         self.menu_bar.setSpacing(2)
         app_bar_layout.addLayout(self.menu_bar)
         app_bar_layout.addStretch(1)
-        self.minimize_button = self._icon_button("minimize", "Minimize", lambda: self.showMinimized())
+        self.minimize_button = self._icon_button("minus", "Minimize", lambda: self.showMinimized())
         self.maximize_button = self._icon_button("maximize", "Maximize", self._toggle_maximized)
         self.close_window_button = self._icon_button("x", "Close window", self.close)
         self.close_window_button.setObjectName("windowCloseButton")
