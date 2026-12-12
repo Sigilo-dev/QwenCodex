@@ -75,7 +75,9 @@ The chosen mode is stored locally. Path grants are scoped to the task; temporary
 
 Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Text edits exclude binaries. To copy bytes or a directory tree, ask for one source and an exact new destination with an existing parent, e.g. `Copy src to src-backup`. The copy preserves empty folders. Trees containing symlinks, junctions, .git, node_modules, .venv or protected storage are rejected. Undo checks for changes before removing the copy.
 
-For deletion, name the exact file and request its removal explicitly. The app reads and hashes it before inference. Unverified deletions are excluded and reported. Independent creations can continue with separate folder and file previews.
+Full access supports overwriting files, creating missing parent folders and removing requested groups of files or project subfolders. Each batch has a verified backup. Folder removal archives the original on the same volume as Versions. Use Versions → Undo last change once per batch. Review mode is the default on new installations.
+
+In the other modes, name the exact file and request its removal explicitly. The app reads and hashes it before inference. Unverified deletions are excluded and reported. Independent creations can continue with separate folder and file previews.
 
 Python calculates the diffs and validates every path, expected match count, and file hash. The preview is displayed in the chat with added/removed lines; apply or cancel from the same response card. Before writes, the app records before/after versions and a journal, writes through temporary files, and attempts rollback if a batch fails. It refuses to overwrite a file that changed after preview. **Versions** lets you inspect retained diffs, undo the last operation, and recover an interrupted write. Undo rechecks the current file to avoid overwriting unrelated edits.
 
@@ -95,6 +97,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.4.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.5.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from ChangeHistory import ChangeHistory
 from ChatQueue import ChatQueue
-from FileOperations import FileAccessError, FileOperations, PreparedChanges, parse_prompt_paths, is_link
+from FileOperations import FileAccessError, FileOperations, PreparedChanges, parse_prompt_paths, is_link, deletion_requested
 from GitHubClone import (
     GitHubCloneError,
     GitHubCloneWorker,
@@ -102,7 +102,7 @@ TASK_RESPONSE_SCHEMA = {
 }
 
 
-def checkout_schema(prompt):
+def checkout_schema(prompt, full_access=False):
     """Constrain each operation independently so a patch cannot omit its new text."""
     schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
     changes = schema["properties"]["changes"]
@@ -131,6 +131,7 @@ def checkout_schema(prompt):
     ]
     requested = {index for pattern, index in intents if re.search(r"(?i)\b(?:" + pattern + r")\b", prompt)}
     can_delete = bool(re.search(r"(?i)\b(?:elimina\w*|borra\w*|delete|remove)\b", prompt))
+    can_delete = can_delete or (full_access and deletion_requested(prompt))
     if not can_delete:
         variants[4]["properties"]["operation"]["enum"] = ["mkdir"]
     if (len(requested) == 1 and not can_delete
@@ -897,7 +898,18 @@ class ProjectTaskWorker(QThread):
                     "return a proposal for requested changes. Never claim edits were applied. "
                     "Do not infer permission to edit an original if the user requested a separate copy."
                 )
-            response_schema = checkout_schema(self.prompt) if self.after_clone else TASK_RESPONSE_SCHEMA
+            if self.files.full_access and not self.read_only:
+                instructions = instructions.replace("exact file explicitly named by the user", "exact requested file or subfolder")
+                instructions = instructions.replace(" and the user explicitly names the file", "")
+                instructions = instructions.replace(" (alone, never overwrite)", "").replace(" with existing parent", "")
+                instructions += (
+                    "\nFull access with verified backups is active. For this mode, the user may request "
+                    "deletions by category without enumerating each name. Use one delete operation per "
+                    "exact matching file or subfolder, only for requested removals. Never delete a file "
+                    "to edit its content. Existing file destinations can be replaced by create, copy, "
+                    "move or rename. Missing parent folders are prepared locally. No confirmation is needed."
+                )
+            response_schema = checkout_schema(self.prompt, self.files.full_access) if self.after_clone else TASK_RESPONSE_SCHEMA
             if self.read_only:
                 instructions += "\nREAD ONLY: only inspect and reply. Report findings and proposed steps, never modifications. Ignore write instructions."
                 response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
@@ -979,7 +991,7 @@ class ProjectTaskWorker(QThread):
                     if (not attempt and not self.read_only and result["kind"] == "proposal"
                             and all(c.get("operation") == "delete" for c in result["changes"])
                             and re.search(r"(?i)\b(?:crea\w*|create|genera\w*|generate)\b", self.prompt)):
-                        kept, skipped = self.files.filter_deletions(result["changes"], verified)
+                        kept, skipped = self.files.filter_deletions(result["changes"], verified, self.prompt, snapshots)
                         if skipped and not kept:
                             deferred = skipped
                             self.diagnostic.emit({"code": "preserved", **result.get("_ollama", {})})
@@ -1022,7 +1034,7 @@ class ProjectTaskWorker(QThread):
             if result.get("kind") == "proposal" or deferred:
                 if deferred:
                     result["changes"] = [c for c in result["changes"] if c.get("operation") in {"create", "mkdir"}]
-                result["changes"], omitted = self.files.filter_deletions(result["changes"], verified)
+                result["changes"], omitted = self.files.filter_deletions(result["changes"], verified, self.prompt, snapshots)
                 omitted.extend(deferred)
                 if omitted:
                     names = ", ".join(dict.fromkeys(omitted))
@@ -1035,7 +1047,7 @@ class ProjectTaskWorker(QThread):
                         self.completed.emit(result)
                         return
             compact = all(isinstance(item, dict) and item.get("operation") in {"replace_all", "delete", "rename", "move", "copy", "mkdir", "move_directory"} for item in result.get("changes", []))
-            if result.get("kind") == "proposal" and (not context_truncated or compact):
+            if result.get("kind") == "proposal" and (not context_truncated or compact or self.files.full_access):
                 self.progress.emit("Response complete. Validating paths, matches, and content…")
                 scopes = [self.files.require_authorized(value) for value in self.requested_paths] or [self.files.working_root]
                 if self.files.authorization_handler and not self.files.task_scopes:
@@ -1047,7 +1059,7 @@ class ProjectTaskWorker(QThread):
                         path = self.files.require_authorized(item[field])
                         self.files.require_task_scope(path, self.files.task_scopes or scopes)
                         scopes = list(self.files.task_scopes or scopes)
-                if (self.after_clone and not self.ledger
+                if ((self.after_clone or self.files.full_access) and not self.ledger
                         and all(item.get("operation") in {"mkdir", "create"} for item in result["changes"])):
                     pending = [item for item in result["changes"] if not self.files.creation_verified(item)]
                     if not pending:
@@ -1057,6 +1069,11 @@ class ProjectTaskWorker(QThread):
                         return
                     result["changes"] = pending
                 changes = result["changes"]
+                if self.files.full_access and not self.ledger:
+                    batches = self.files.full_access_batches(changes)
+                    if batches:
+                        result["changes"], result["_remaining_batches"] = batches[0], batches[1:]
+                        changes = batches[0]
                 if (1 < len(changes) <= 100 and not self.ledger
                         and all(c["operation"] in {"create", "mkdir", "delete"} for c in changes)
                         and any(c["operation"] == "mkdir" for c in changes)):
@@ -1447,7 +1464,7 @@ class ChatWindow(QMainWindow):
         options = (
             ("ask", "Ask for approval", "Review every file change and confirm repository clones.", "circle-check"),
             ("auto", "Approve for me", "Apply safe file edits with backups. Ask before folder moves, clones, or external paths.", "shield-check"),
-            ("full", "Full access", "Automatically authorize task paths and supported changes. Path checks and backups stay active.", "shield"),
+            ("full", "Full access", "Apply edits, overwrites and requested removals automatically with verified backups.", "shield"),
         )
         for mode, title, description, icon_name in options:
             option = QPushButton()
@@ -1520,7 +1537,7 @@ class ChatWindow(QMainWindow):
             "Qwen Codex never runs model-generated commands or opens a terminal.\n\n"
             "Ask for approval: preview and confirm every file change.\n\n"
             "Approve for me: automatically apply safe file edits with backups; ask before folder moves, clones, or external paths.\n\n"
-            "Full access: automatically authorize paths needed by supported operations, including working-folder moves. Path validation, protected application storage, hashes, and backups still apply.",
+            "Full access: apply project changes without prompts, including file overwrites and requested removals by category. Backups, protected storage and concurrent-edit checks stay active.",
         )
 
     def _toggle_maximized(self):
@@ -1717,6 +1734,7 @@ class ChatWindow(QMainWindow):
 
     def _set_access_mode(self, mode):
         self.access_mode = mode
+        self.files.full_access = mode == "full"
         self.workspace.state.setdefault("settings", {})["access_mode"] = mode
         self.workspace.save()
         self.access_button.setText({"ask": "Ask for approval", "auto": "Approve for me", "full": "Full access"}[mode])
@@ -2426,7 +2444,9 @@ class ChatWindow(QMainWindow):
             return
         if len(paths) == 1:
             explicit = self.files.require_authorized(paths[0])
-            if explicit.is_dir():
+            remove_folder = (self.files.full_access and not checkouts and deletion_requested(prompt)
+                             and re.search(r"""(?i)\b(?:elimin\w*|borr\w*|quit\w*|suprim\w*|delete|remove)\s+(?:(?:la|el|the)\s+)?(?:(?:carpeta|directorio|folder|directory)\s+)?["'\u2018\u201c`]?[a-z]:[\\/]""", prompt))
+            if explicit.is_dir() and not remove_folder:
                 self.files.working_root = explicit
                 self.project_granted = explicit.is_relative_to(self.workspace.projects_dir)
                 self.chat["project"] = str(explicit)

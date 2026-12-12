@@ -41,6 +41,8 @@ class ChangeHistory:
                 if data is not None:
                     backup = folder / f"{side}-{index:04d}.bin"
                     FileOperations._atomic_write(backup, data)
+                    if sha256(backup.read_bytes()) != sha256(data):
+                        raise RuntimeError("Backup verification failed. No changes applied.")
                     relative = str(backup.relative_to(self.storage_dir))
                 entry[side].append({"path": str(path), "backup": relative,
                                     "sha256": sha256(data) if data is not None else None})
@@ -51,7 +53,7 @@ class ChangeHistory:
     def stage_directory(self, label, operation):
         entry, folder = self._new_entry(label)
         entry["directory"] = operation
-        if operation["operation"] == "move_directory":
+        if operation["operation"] in {"move_directory", "archive_directory"}:
             snapshot = folder / "before-tree"
             def durable_copy(source, destination):
                 with open(source, "rb") as src, open(destination, "wb") as dst:
@@ -66,6 +68,22 @@ class ChangeHistory:
         self._manifest["entries"].append(entry)
         self._save()
         return entry
+
+    def archive_path(self, entry):
+        folder = (self.backups_dir / entry["id"]).resolve(strict=True)
+        if folder.parent != self.backups_dir.resolve() or folder.name != entry["id"]:
+            raise RuntimeError("Invalid backup directory.")
+        return folder / "retained-tree"
+
+    def restore_archive(self, entry):
+        operation = entry["directory"]
+        source = Path(operation["path"])
+        archive = self.archive_path(entry)
+        if source.exists() or source.is_symlink():
+            raise RuntimeError("The original path is occupied. Its contents were preserved.")
+        if not archive.is_dir() or archive.is_symlink() or tree_fingerprint(archive, True) != operation["fingerprint"]:
+            raise RuntimeError("The archived folder changed. No paths were replaced.")
+        os.rename(archive, source)
 
     def commit(self, entry):
         entry["state"] = "applied"
@@ -167,7 +185,10 @@ class ChangeHistory:
             entry["state"] = "undoing"
             self._save()
             try:
-                directory_callback(entry["directory"])
+                if entry["directory"]["operation"] == "archive_directory":
+                    self.restore_archive(entry)
+                else:
+                    directory_callback(entry["directory"])
             except Exception:
                 entry["state"] = "applied"
                 self._save()
@@ -204,7 +225,12 @@ class ChangeHistory:
             if "directory" in entry:
                 operation = entry["directory"]
                 source = files.require_authorized(operation["path"])
-                if operation["operation"] == "mkdir":
+                if operation["operation"] == "archive_directory":
+                    if not source.exists():
+                        self.restore_archive(entry)
+                    elif self.archive_path(entry).exists() or tree_fingerprint(source, True) != operation["fingerprint"]:
+                        raise RuntimeError("Archive recovery would overwrite a modified folder.")
+                elif operation["operation"] == "mkdir":
                     if source.exists():
                         files.undo_directory(operation)
                 else:

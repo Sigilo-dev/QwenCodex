@@ -52,6 +52,14 @@ def is_link(path: Path) -> bool:
         return False
 
 
+def deletion_requested(prompt):
+    intent = re.search(r"(?i)\b(?:elimin\w*|borr\w*|quit\w*|suprim\w*|descart\w*|delete|remove|clean|limpia\w*)\b", prompt)
+    if not intent or re.search(r"(?i)\b(?:no|sin|nunca|evita|not|never|without|don't)\s+(?:\w+\s+){0,2}$", prompt[:intent.start()]):
+        return False
+    return not re.match(r"(?i)\s+(?:(?:el|la|las|los|the)\s+)?(?:texto|text|líneas?|lines?|comentarios?|comments?|contenido|content|referencias?|references?|marca|(?:todo )?lo que diga|restricciones|restrictions|(?:all )?occurrences|(?:todas )?las menciones)\b",
+                        prompt[intent.end():])
+
+
 def tree_file_hash(path):
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
@@ -158,6 +166,7 @@ class FileOperations:
         self.task_scopes = ()
         self.authorization_handler = None
         self.blocked_checkouts = ()
+        self.full_access = False
 
     def request_access(self, path: Path, reason="access") -> bool:
         """The UI owns the decision; a worker can only request it and wait."""
@@ -264,8 +273,9 @@ class FileOperations:
             candidate = candidate.parent
         return (candidate if candidate.is_dir() else candidate.parent).resolve()
 
-    @staticmethod
-    def _check_supported(path: Path):
+    def _check_supported(self, path: Path):
+        if self.full_access:
+            return
         if path.suffix.lower() not in SUPPORTED_EXTENSIONS and path.name.casefold() not in SUPPORTED_NAMES:
             raise FileAccessError(f"File type is not supported: {path.suffix or '(no extension)'}")
 
@@ -633,8 +643,9 @@ class FileOperations:
                     continue
         return verified
 
-    def filter_deletions(self, changes, verified):
-        """Never expand access or trust a model-provided hash for a deletion."""
+    def filter_deletions(self, changes, verified, prompt="", snapshots=None):
+        """Bind destructive operations to local data, never to model-supplied hashes."""
+        allow_groups = self.full_access and deletion_requested(prompt)
         kept, skipped = [], []
         for item in changes:
             if item.get("operation") != "delete":
@@ -645,11 +656,51 @@ class FileOperations:
                 path = self.require_authorized(raw, request_access=False)
             except (FileAccessError, OSError, ValueError):
                 path = None
+            if allow_groups and path and any(
+                    path == root or path.is_relative_to(root)
+                    for root in (self.task_scopes or (self.working_root,)) if root):
+                if path.is_dir() and path != self.working_root:
+                    kept.append({"operation": "delete", "path": str(path)})
+                    continue
+                if path.is_file() and path not in verified:
+                    verified[path] = (snapshots or {}).get(path) or tree_file_hash(path)
             if path not in verified:
                 skipped.append(Path(raw).name or "?")
             else:
                 kept.append({"operation": "delete", "path": str(path), "expected_sha256": verified[path]})
         return kept, skipped
+
+    def full_access_batches(self, changes):
+        """Create missing parents through the normal journal, never during preview."""
+        if not 1 <= len(changes) <= 100:
+            raise FileAccessError("Limit each proposal to 100 operations.")
+        folders, batches, files = set(), [], []
+        for item in changes:
+            op = item["operation"]
+            source = self._model_path(item["path"])
+            target = (source if op in {"create", "mkdir"} else
+                      self._model_path(item["destination"]) if "destination" in item else None)
+            if target:
+                parent = target if op == "mkdir" else target.parent
+                while not parent.exists():
+                    if parent == parent.parent:
+                        raise FileAccessError("Destination drive is unavailable.")
+                    folders.add(self.require_authorized(parent))
+                    parent = parent.parent
+            if op == "mkdir":
+                continue
+            if op in {"copy", "move_directory"} or source.is_dir() and op in {"rename", "move", "delete"}:
+                if files:
+                    batches.append(files)
+                    files = []
+                batches.append([item])
+            else:
+                files.append(item)
+        if files:
+            batches.append(files)
+        parents = [[{"operation": "mkdir", "path": str(path)}]
+                   for path in sorted(folders, key=lambda p: (len(p.parts), str(p)))]
+        return parents + batches
 
     def creation_verified(self, item):
         """A path alone is not evidence that a requested file has the right content."""
@@ -659,7 +710,8 @@ class FileOperations:
             return path.is_dir()
         content = item.get("new_text")
         return (item["operation"] == "create" and isinstance(content, str)
-                and path.is_file() and self.read_bytes(path) == encode_text(content, "utf-8", "\n"))
+                and path.is_file() and path.stat().st_size <= MAX_FILE_BYTES
+                and (path.read_bytes() if self.full_access else self.read_bytes(path)) == encode_text(content, "utf-8", "\n"))
 
     def prepare_changes(self, changes: list[dict], label="Proposed changes", on_progress=None) -> PreparedChanges:
         from RepositoryIntelligence import expand_operations, validate_syntax
@@ -681,6 +733,15 @@ class FileOperations:
                 raise FileAccessError("Invalid operation.")
             op = item.get("operation")
             source = self._model_path(item.get("path", ""))
+            if self.full_access and op == "delete" and source.is_dir():
+                if len(changes) != 1 or source == Path(source.anchor) or any(
+                        self._is_within(p, source) for p in [*self.protected_roots, self.working_root] if p):
+                    raise FileAccessError("Archive one project subfolder at a time.")
+                fingerprint = tree_fingerprint(source, True)
+                operation = {"operation": "archive_directory", "path": str(source),
+                             "include_repository": True, "fingerprint": fingerprint}
+                return PreparedChanges({}, {}, {}, {source: f"Archive {source} · {len(fingerprint)} entries"},
+                                       label, operation, task_scopes=tuple(self.task_scopes))
             if op == "copy":
                 if len(changes) != 1:
                     raise FileAccessError("Copy one file or directory per proposal.")
@@ -711,7 +772,8 @@ class FileOperations:
                     if safe.stat().st_size > MAX_FILE_BYTES:
                         raise FileAccessError(f"File exceeds 64 MB: {safe}")
                     data = safe.read_bytes()
-                    decode_text(data)
+                    if not self.full_access or op not in {"delete", "move", "rename", "create"}:
+                        decode_text(data)
                     before[path], virtual[k] = data, data
                 else:
                     if not allow_missing:
@@ -787,7 +849,7 @@ class FileOperations:
 
             elif op == "create":
                 k, path = register(item.get("path", ""), allow_missing=True)
-                if virtual[k] is not None or path.exists():
+                if not self.full_access and (virtual[k] is not None or path.exists()):
                     raise FileAccessError(f"An existing file will not be overwritten: {path}")
                 self._check_supported(path)
                 self._ensure_parent(path)
@@ -806,7 +868,7 @@ class FileOperations:
                     raise FileAccessError("Source and destination are the same path.")
                 if virtual[src] is None:
                     raise FileAccessError(f"Source does not exist: {source}")
-                if virtual[dst] is not None or destination.exists():
+                if not self.full_access and (virtual[dst] is not None or destination.exists()):
                     raise FileAccessError(f"Destination will not be overwritten: {destination}")
                 self._check_supported(destination)
                 self._ensure_parent(destination)
@@ -857,7 +919,8 @@ class FileOperations:
                                deleted_files=tuple(deletions), bulk=bulk, validation=validation, task_scopes=tuple(self.task_scopes))
 
     def _prepare_copy(self, source, destination, label):
-        if destination.exists() or self._is_within(destination, source):
+        overwrite = self.full_access and source.is_file() and destination.is_file()
+        if (destination.exists() and not overwrite) or self._is_within(destination, source):
             raise FileAccessError("Destination exists or is inside the source. Choose another path.")
         self._ensure_parent(destination)
         preview = f"Copy without overwriting:\n- {source}\n+ {destination}"
@@ -865,15 +928,20 @@ class FileOperations:
             if source.stat().st_size > MAX_FILE_BYTES:
                 raise FileAccessError("File exceeds 64 MB.")
             data = source.read_bytes()
-            return PreparedChanges({destination: None}, {destination: data},
-                                   {source: sha256(data), destination: None},
+            if overwrite and destination.stat().st_size > MAX_FILE_BYTES:
+                raise FileAccessError("The destination exceeds the file backup limit.")
+            old = destination.read_bytes() if overwrite else None
+            if overwrite:
+                preview = f"Copy with backup:\n- {source}\n+ {destination}"
+            return PreparedChanges({destination: old}, {destination: data},
+                                   {source: sha256(data), destination: sha256(old) if overwrite else None},
                                    {destination: f"{preview}\n{len(data)} bytes · SHA256 {sha256(data)}"},
                                    label, task_scopes=tuple(self.task_scopes))
         if not source.is_dir() or source == Path(source.anchor) or any(
                 self._is_within(p, source) for p in self.protected_roots):
             raise FileAccessError("Missing or protected copy source.")
-        fingerprint = tree_fingerprint(source)
-        operation = {"operation": "copy_directory", "path": str(source),
+        fingerprint = tree_fingerprint(source, self.full_access)
+        operation = {"operation": "copy_directory", "path": str(source), "include_repository": self.full_access,
                      "destination": str(destination), "fingerprint": fingerprint}
         return PreparedChanges({}, {}, {}, {source: f"{preview}\n{len(fingerprint)} entries"},
                                label, operation, task_scopes=tuple(self.task_scopes))
@@ -907,7 +975,12 @@ class FileOperations:
 
     @staticmethod
     def _display(data):
-        return "" if data is None else normalize_newlines(decode_text(data).text)
+        if data is None:
+            return ""
+        try:
+            return normalize_newlines(decode_text(data).text)
+        except FileAccessError:
+            return f"Binary file · {len(data)} bytes · SHA256 {sha256(data)}"
 
     @classmethod
     def _make_diffs(cls, before, after):
@@ -1029,8 +1102,11 @@ class FileOperations:
         if operation["operation"] == "mkdir":
             if source.exists():
                 raise FileAccessError("The folder appeared after preview.")
-        elif destination.exists() or tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]:
+        elif ((operation["operation"] != "archive_directory" and destination.exists())
+              or tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]):
             raise FileAccessError("The folder changed after preview.")
+        if operation["operation"] != "mkdir" and self._is_within(history.storage_dir.resolve(), source):
+            raise FileAccessError("The source contains the backup storage.")
         entry = history.stage_directory(plan.label, operation)
         entry["validation"] = plan.validation or {}
         history._save()
@@ -1038,11 +1114,16 @@ class FileOperations:
         try:
             if operation["operation"] == "mkdir":
                 source.mkdir()
+            elif operation["operation"] == "archive_directory":
+                destination = history.archive_path(entry)
+                if destination.exists() or tree_fingerprint(source, True) != operation["fingerprint"]:
+                    raise FileAccessError("The folder changed while the backup was being saved.")
+                os.rename(source, destination)
             elif operation["operation"] == "copy_directory":
                 with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
                     candidate = Path(stage) / "tree"
                     shutil.copytree(source, candidate, symlinks=True)
-                    if tree_fingerprint(candidate) != operation["fingerprint"]:
+                    if tree_fingerprint(candidate, operation.get("include_repository", False)) != operation["fingerprint"]:
                         raise FileAccessError("Copy verification failed. Source changed during copy.")
                     self.require_authorized(destination)
                     if destination.exists():
@@ -1064,6 +1145,8 @@ class FileOperations:
                     os.rename(destination, source)
             history.abort(entry)
             raise
+        if operation["operation"] == "archive_directory":
+            return {source: None}
         if operation["operation"] == "move_directory":
             self._relocate_working_root(source, destination)
         return {source: None, destination: b""} if source != destination else {source: b""}
@@ -1083,8 +1166,22 @@ class FileOperations:
         else:
             destination = self.require_authorized(operation["destination"])
             if operation["operation"] == "copy_directory":
-                if not destination.is_dir() or tree_fingerprint(destination) != operation["fingerprint"]:
+                if not destination.is_dir() or tree_fingerprint(destination, operation.get("include_repository", False)) != operation["fingerprint"]:
                     raise FileAccessError("The copy has changed. Undo will preserve it.")
+                if operation.get("include_repository"):
+                    # Quarantine the intact copy next to its destination before removing it.
+                    stage = Path(tempfile.mkdtemp(dir=destination.parent))
+                    moved = stage / "copy"
+                    os.rename(destination, moved)
+                    try:
+                        if tree_fingerprint(moved, True) != operation["fingerprint"]:
+                            raise FileAccessError("Concurrent change detected during undo.")
+                    except Exception:
+                        os.rename(moved, destination)
+                        stage.rmdir()
+                        raise
+                    shutil.rmtree(stage)
+                    return
                 for relative, digest in reversed(list(operation["fingerprint"].items())):
                     child = self.require_authorized(destination / relative)
                     if digest == "directory":
