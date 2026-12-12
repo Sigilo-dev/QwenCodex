@@ -28,6 +28,23 @@ class OllamaClient:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.cancelled = threading.Event()
         self.response = None
+        self.active_context = 0
+        self.model_limits = {}
+
+    def model_context(self, model):
+        if model not in self.model_limits:
+            try:
+                request = urllib.request.Request(
+                    f"{self.base_url}/api/show", data=json.dumps({"model": model}).encode(),
+                    headers={"Content-Type": "application/json"})
+                with self.opener.open(request, timeout=1) as response:
+                    info = json.load(response)["model_info"]
+                limit = int(info[info["general.architecture"] + ".context_length"])
+                if limit > 0:
+                    self.model_limits[model] = limit
+            except (OSError, KeyError, TypeError, ValueError):
+                return 0
+        return self.model_limits.get(model, 0)
 
     def cancel(self):
         self.cancelled.set()
@@ -49,12 +66,14 @@ class OllamaClient:
 
     def allocation(self, model):
         """Read model placement only. No prompts or responses are requested."""
+        self.active_context = 0
         try:
             req = urllib.request.Request(f"{self.base_url}/api/ps")
             with self.opener.open(req, timeout=0.8) as response:
                 models = json.load(response)["models"]
             for item in models:
                 if item.get("name") == model:
+                    self.active_context = int(item.get("context_length") or 0)
                     return allocation_label(item)
             return "", "Modelo en espera. Se carga al enviar una consulta."
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
@@ -209,6 +228,7 @@ def allocation_label(item):
 
 class OllamaStatusWorker(QThread):
     placement = Signal(str, str)
+    context = Signal(int, int)
     status = Signal(bool, list)
 
     def __init__(self, client: OllamaClient, model=""):
@@ -222,5 +242,6 @@ class OllamaStatusWorker(QThread):
             self.status.emit(True, models)
             if self.model in models:
                 self.placement.emit(*self.client.allocation(self.model))
+                self.context.emit(self.client.model_context(self.model), self.client.active_context)
         except OllamaError:
             self.status.emit(False, [])

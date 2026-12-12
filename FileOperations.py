@@ -596,6 +596,61 @@ class FileOperations:
         if path.parent.is_symlink():
             raise FileAccessError(f"Cannot write inside a folder that is a symbolic link: {path.parent}")
 
+    def deletion_snapshots(self, prompt, roots):
+        """Bind an explicit deletion request to one unambiguous pre-inference read."""
+        clauses = re.split(r"[\n;!?]|\.\s+|\s+(?:y|and)\s+(?=(?:crea|edit|modific|cambi|copy|copia|update|add))", prompt, flags=re.I)
+        requests = []
+        for clause in clauses:
+            verb = re.search(r"(?i)\b(?:elimin(?:a|ar|e|es)|borr(?:a|ar|e|es)|delete|remove)\b", clause)
+            if not verb or re.search(r"(?i)\b(?:no|sin|nunca|evita|not|never|without|don't|conserva|mantén)\b", clause):
+                continue
+            target = clause[verb.end():]
+            if re.search(r"(?i)\b(?:líneas?|lines?|texto|text|referencias?|references?|comentarios?|comments?|contenido|content|from|dentro|marca|en|copy|copia)\b", target):
+                continue
+            requests.append(target)
+        if not requests:
+            return {}
+        matches = {}
+        for path in self.iter_files(roots):
+            if self.cancelled():
+                raise FileAccessError("Request stopped.")
+            if any(self.prompt_names_file(target, path) for target in requests):
+                matches.setdefault(path.name.casefold(), set()).add(path)
+        verified = {}
+        for paths in matches.values():
+            absolute = {p for p in paths if any(str(p).replace("\\", "/").casefold()
+                        in target.replace("\\", "/").casefold() for target in requests)}
+            if absolute:
+                paths = absolute
+            elif not any(re.search(r"(?i)(?<![\w./\\-])" + re.escape(next(iter(paths)).name)
+                                   + r"(?![\w-]|\.[\w-])", target) for target in requests):
+                continue
+            if len(paths) == 1:
+                path = next(iter(paths))
+                try:
+                    verified[path] = sha256(self.read_bytes(path))
+                except (OSError, FileAccessError):
+                    continue
+        return verified
+
+    def filter_deletions(self, changes, verified):
+        """Never expand access or trust a model-provided hash for a deletion."""
+        kept, skipped = [], []
+        for item in changes:
+            if item.get("operation") != "delete":
+                kept.append(item)
+                continue
+            raw = item.get("path", "")
+            try:
+                path = self.require_authorized(raw, request_access=False)
+            except (FileAccessError, OSError, ValueError):
+                path = None
+            if path not in verified:
+                skipped.append(Path(raw).name or "?")
+            else:
+                kept.append({"operation": "delete", "path": str(path), "expected_sha256": verified[path]})
+        return kept, skipped
+
     def creation_verified(self, item):
         """A path alone is not evidence that a requested file has the right content."""
         path = self._model_path(item.get("path", ""))

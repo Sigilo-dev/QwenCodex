@@ -374,7 +374,7 @@ class CheckoutPlan:
 
     def finish(self, successes):
         downloaded = set(map(Path, successes))
-        existing = set(self.ready)
+        existing = set(self.ready) | set(self.blocked)
         self.ready.clear()
         self.blocked.clear()
         self.rows.clear()

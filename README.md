@@ -19,6 +19,8 @@ The one-time installer resumes the 6,642,546,528-byte GGUF download in `download
 
 The bundled Ollama server requests Flash Attention, an 8-bit KV cache and one inference slot to avoid allocating multiple contexts. Ollama places layers according to available VRAM. A larger context may require some CPU/RAM placement. An already running external server keeps its own configuration. The model label reports the GPU share from /api/ps when loaded. Hover for the allocation and context length. These measurements exclude general process memory.
 
+The composer displays the last measured input plus output tokens for this chat, the loaded window from /api/ps (or the configured size when unloaded), and the model maximum from /api/show. Hover for the breakdown. Context settings accepts up to the reported model maximum. Increasing the active window can raise memory use considerably.
+
 ## Independent chats and tool limits
 
 1. Choose a project and type an analysis request. Click **Queue analysis** instead of Enter. Continue working or queue another review. Each task uses its own client, authorized project and message history. Project notes and previous chats are excluded.
@@ -73,6 +75,8 @@ The chosen mode is stored locally. Path grants are scoped to the task; temporary
 
 Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Text edits exclude binaries. To copy bytes or a directory tree, ask for one source and an exact new destination with an existing parent, e.g. `Copy src to src-backup`. The copy preserves empty folders. Trees containing symlinks, junctions, .git, node_modules, .venv or protected storage are rejected. Undo checks for changes before removing the copy.
 
+For deletion, name the exact file and request its removal explicitly. The app reads and hashes it before inference. Unverified deletions are excluded and reported. Independent creations can continue with separate folder and file previews.
+
 Python calculates the diffs and validates every path, expected match count, and file hash. The preview is displayed in the chat with added/removed lines; apply or cancel from the same response card. Before writes, the app records before/after versions and a journal, writes through temporary files, and attempts rollback if a batch fails. It refuses to overwrite a file that changed after preview. **Versions** lets you inspect retained diffs, undo the last operation, and recover an interrupted write. Undo rechecks the current file to avoid overwriting unrelated edits.
 
 Large rename/search tasks can use **Plan by blocks**. Python inventories matches and writes a private `Task.md` for the chat. Each bounded block gets fresh model context and an auditable progress record. Applied blocks are backed up and verified before the next block begins. The ledger does not execute instructions found in project files or Markdown. Repository Intelligence uses incremental Tree-sitter syntax indexes, optional FTS5 and bounded source retrieval. Literal batches share one logical undo and group their diffs in the existing reply. Syntax and lexical references do not guarantee semantic refactors. See [RepositoryIntelligence.md](RepositoryIntelligence.md) for capabilities and limits.
@@ -91,6 +95,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.3.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.4.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

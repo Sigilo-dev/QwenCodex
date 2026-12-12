@@ -502,7 +502,7 @@ class SettingsDialog(FloatingDialog):
         self.turns_spin.setRange(1, 30)
         self.turns_spin.setValue(turns)
         self.context_spin = QSpinBox()
-        self.context_spin.setRange(4096, 32768)
+        self.context_spin.setRange(4096, getattr(parent, "model_limit", 0) or max(32768, context_tokens))
         self.context_spin.setSingleStep(1024)
         self.context_spin.setValue(context_tokens)
         form.addRow("Local model", QLabel(MODEL))
@@ -911,10 +911,12 @@ class ProjectTaskWorker(QThread):
             from RepositoryIntelligence import ContextManager
             previous = ContextManager.compact(previous, max(0, budget // 3))
             memory = self.memory[:1500]
-            max_chars = min(24000, budget - sum(len(item["content"]) for item in previous) - len(memory))
+            max_chars = min(max(24000, self.context_tokens), budget - sum(len(item["content"]) for item in previous) - len(memory))
             if max_chars < 1500:
                 raise FileAccessError("The request exceeds the available context. Shorten it or start another chat.")
-            snapshots = {}
+            deletion_roots = [self.files.require_authorized(p) for p in self.requested_paths] or [self.files.working_root]
+            verified = {} if self.read_only else self.files.deletion_snapshots(self.prompt, deletion_roots)
+            snapshots = dict(verified)
             context_paths = self.requested_paths
             if self.after_clone and not self.ledger:
                 named = [p for p in self.files.iter_files([Path(p) for p in context_paths])
@@ -937,6 +939,7 @@ class ProjectTaskWorker(QThread):
             from Harness import InspectionGuard
             guard = InspectionGuard()
             retrieval_remaining = 4
+            deferred = []
             for attempt in range(2):
                 try:
                     result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit,
@@ -973,6 +976,23 @@ class ProjectTaskWorker(QThread):
                             or not isinstance(result.get("changes"), list)
                             or (result.get("kind") == "proposal" and not result["changes"])):
                         raise OllamaResponseError("The response did not contain a usable proposal. No changes were applied.", "invalid_shape", result.get("_ollama", {}))
+                    if (not attempt and not self.read_only and result["kind"] == "proposal"
+                            and all(c.get("operation") == "delete" for c in result["changes"])
+                            and re.search(r"(?i)\b(?:crea\w*|create|genera\w*|generate)\b", self.prompt)):
+                        kept, skipped = self.files.filter_deletions(result["changes"], verified)
+                        if skipped and not kept:
+                            deferred = skipped
+                            self.diagnostic.emit({"code": "preserved", **result.get("_ollama", {})})
+                            self.reset_text.emit()
+                            self.progress.emit("Archivos conservados. Revisando las creaciones pendientes…")
+                            response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
+                            fields = response_schema["properties"]
+                            fields["kind"]["enum"] = ["reply", "proposal"]
+                            fields["changes"]["items"]["properties"]["operation"]["enum"] = ["create", "mkdir"]
+                            messages.append({"role": "user", "content":
+                                "Deletion was not verified. Preserve all existing files. Propose only the "
+                                "independent directories and new files explicitly requested, or reply."})
+                            continue
                     break
                 except OllamaResponseError as exc:
                     self.diagnostic.emit({"code": exc.code, "attempt": attempt + 1, **exc.metadata})
@@ -995,8 +1015,25 @@ class ProjectTaskWorker(QThread):
                 if sources:
                     result["message"] += "\n\n" + "\n".join("- `" + path + "`" for path in sources[:3])
             self.diagnostic.emit({"code": "complete", **metadata})
+            if self.read_only:
+                result["_usage"] = {k: metadata.get(k) for k in ("prompt_eval_count", "eval_count")}
             result["_context_truncated"] = context_truncated
             result["_context_chars"] = sum(len(item["content"]) for item in messages)
+            if result.get("kind") == "proposal" or deferred:
+                if deferred:
+                    result["changes"] = [c for c in result["changes"] if c.get("operation") in {"create", "mkdir"}]
+                result["changes"], omitted = self.files.filter_deletions(result["changes"], verified)
+                omitted.extend(deferred)
+                if omitted:
+                    names = ", ".join(dict.fromkeys(omitted))
+                    result["_preserved"] = (
+                        f"Conservé {names}. No pude verificar una solicitud de borrado inequívoca "
+                        "para esos archivos. Para borrarlos, indica el nombre completo y la ruta."
+                    )
+                    if not result["changes"]:
+                        result.update(kind="reply", message=result["_preserved"])
+                        self.completed.emit(result)
+                        return
             compact = all(isinstance(item, dict) and item.get("operation") in {"replace_all", "delete", "rename", "move", "copy", "mkdir", "move_directory"} for item in result.get("changes", []))
             if result.get("kind") == "proposal" and (not context_truncated or compact):
                 self.progress.emit("Response complete. Validating paths, matches, and content…")
@@ -1010,21 +1047,29 @@ class ProjectTaskWorker(QThread):
                         path = self.files.require_authorized(item[field])
                         self.files.require_task_scope(path, self.files.task_scopes or scopes)
                         scopes = list(self.files.task_scopes or scopes)
-                    if item.get("operation") == "delete":
-                        if self.after_clone and not re.search(r"(?i)\b(?:elimina\w*|borra\w*|delete|remove)\b", self.prompt):
-                            raise FileAccessError("No se solicitó borrar el archivo. Se conservó el original.")
-                        path = self.files.require_authorized(item.get("path", ""))
-                        if path not in snapshots or not self.files.prompt_names_file(self.prompt, path):
-                            raise FileAccessError("Only files explicitly named and read in this task can be deleted.")
-                        item["expected_sha256"] = snapshots[path]
                 if (self.after_clone and not self.ledger
                         and all(item.get("operation") in {"mkdir", "create"} for item in result["changes"])):
                     pending = [item for item in result["changes"] if not self.files.creation_verified(item)]
                     if not pending:
-                        self.completed.emit({"kind": "reply", "message": "✓ Ya existe lo solicitado. No se sobrescribió nada.",
-                                             "changes": [], "_creation_verified": True})
+                        result.update(kind="reply", message="✓ Ya existe lo solicitado. No se sobrescribió nada.",
+                                      changes=[], _creation_verified=True)
+                        self.completed.emit(result)
                         return
                     result["changes"] = pending
+                changes = result["changes"]
+                if (1 < len(changes) <= 100 and not self.ledger
+                        and all(c["operation"] in {"create", "mkdir", "delete"} for c in changes)
+                        and any(c["operation"] == "mkdir" for c in changes)):
+                    folders = sorted((c for c in changes if c["operation"] == "mkdir"),
+                                     key=lambda c: len(Path(c["path"]).parts))
+                    batches = [[c] for c in folders if not self.files.creation_verified(c)]
+                    for kind in ("create", "delete"):
+                        batch = [c for c in changes if c["operation"] == kind]
+                        if batch:
+                            batches.append(batch)
+                    if batches:
+                        result["changes"], result["_remaining_batches"] = batches[0], batches[1:]
+                        result["message"] = "Preparar estructura del proyecto"
                 if not self.ledger and self.task_store and any(item.get("operation") == "replace_all" for item in result["changes"]):
                     workspace, chat_id = self.task_store
                     roots = [self.files.require_authorized(path) for path in self.requested_paths] or [self.files.working_root]
@@ -1110,6 +1155,11 @@ class ChatWindow(QMainWindow):
         self.background.problem.connect(lambda error: QMessageBox.warning(self, "Queue", error))
         self.context_turns = int(self.workspace.state.get("settings", {}).get("context_turns", 8))
         self.context_tokens = int(self.workspace.state.get("settings", {}).get("context_tokens", 8192))
+        self.model_limit = 0
+        self.active_context = 0
+        self._remaining_batches = []
+        self._batch_success = False
+        self._omitted_delete = False
         self.access_mode = "ask"
         self.chunk_tasks = bool(self.workspace.state.get("settings", {}).get("chunk_tasks", True))
         self.active_task = None
@@ -1349,9 +1399,12 @@ class ChatWindow(QMainWindow):
         saved_mode = self.workspace.state.get("settings", {}).get("access_mode", "ask")
         self._set_access_mode(saved_mode if saved_mode in {"ask", "auto", "full"} else "ask")
         toolbar.addStretch()
-        self.context_label = QLabel("Context ~0 / 8,192")
+        self.context_label = QLabel()
         self.context_label.setObjectName("composerHint")
-        toolbar.addWidget(self.context_label)
+        self.context_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.context_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        composer.addWidget(self.context_label)
+        self._render_context()
         self.model_label = model = QLabel("DeepSeek 9B Q5_K_M")
         model.setObjectName("modelLabel")
         toolbar.addWidget(model)
@@ -1806,7 +1859,7 @@ class ChatWindow(QMainWindow):
                 self.current_message = self.clone_message = None
                 self._stream_buffer = self.last_prompt = ""
                 self.composer.clear()
-                self.context_label.setText(f"Context ~0 / {self.context_tokens:,}")
+                self._render_context()
                 self.chat_title.setText("New Chat")
                 self._record_navigation(self.chat["id"])
             self._refresh_navigation()
@@ -1873,6 +1926,7 @@ class ChatWindow(QMainWindow):
             self._restoring = True
             self._clear_messages()
             self.chat = chat
+            self._render_context()
             self.active_task = task
             self._task_message = None
             self.chat["task_error"] = task_error
@@ -2236,7 +2290,7 @@ class ChatWindow(QMainWindow):
         self.client = OllamaClient()  # A new request has no messages/cache handle from the previous chat.
         self.current_message = self.clone_message = None
         self._stream_buffer = self.last_prompt = ""
-        self.context_label.setText(f"Context ~0 / {self.context_tokens:,}")
+        self._render_context()
         self.composer.clear()
         self.chat_title.setText("New Chat")
         self._record_navigation(self.chat["id"])
@@ -2361,6 +2415,8 @@ class ChatWindow(QMainWindow):
     def _start_project_request(self, prompt, *, checkouts=()):
         # A continuation must never re-enter clone dispatch or reinterpret the parent
         # destination (and every sibling repository) as the requested edit scope.
+        self._remaining_batches = []
+        self._omitted_delete = False
         paths = list(map(str, checkouts)) if checkouts else parse_prompt_paths(prompt)
         if not paths and self.files.working_root and not self.files.is_authorized(self.files.working_root):
             if not self._authorize_prompt_paths([str(self.files.working_root)]):
@@ -2486,6 +2542,8 @@ class ChatWindow(QMainWindow):
         self.clone_plan_worker.start()
 
     def _clone_proposal_ready(self, result: dict):
+        if result.get("_ollama"):
+            self._task_diagnostic(result["_ollama"])
         if self.cancelled:
             self._finish_clone_notice("Request stopped; cloning was not started.", "Stopped.")
             return
@@ -2708,6 +2766,9 @@ class ChatWindow(QMainWindow):
     def _checkout_verified(self):
         run = self._checkout_run
         if run and not self.cancelled:
+            if self._omitted_delete:
+                self._advance_checkout = True
+                return
             self._add_message("assistant", f'✓ Paso {run["index"]}/{len(run["steps"])} verificado · {run["steps"][run["index"]-1][:160]}')
             self._remember("")
             self._advance_checkout = True
@@ -2740,7 +2801,32 @@ class ChatWindow(QMainWindow):
             elapsed = int(time.monotonic() - self._task_started)
             message.set_activity(f"{self._task_phase} · {elapsed} s")
 
+    def _context_status(self, maximum, active):
+        if maximum:
+            self.model_limit = maximum
+        self.active_context = active
+        self._render_context()
+
+    def _render_context(self):
+        usage = self.chat.get("token_usage", {})
+        incoming, generated = usage.get("prompt_eval_count"), usage.get("eval_count")
+        measured = all(type(n) is int and n >= 0 for n in (incoming, generated))
+        used = f"{incoming + generated:,}" if measured else "—"
+        maximum = f"{self.model_limit:,}" if self.model_limit else "—"
+        active = (f"Activo {self.active_context:,}" if self.active_context
+                  else f"Configurado {self.context_tokens:,}")
+        self.context_label.setText(f"Última consulta {used} tokens  ·  {active}  ·  Máximo {maximum}")
+        detail = (f"Entrada {incoming:,} + salida {generated:,} tokens (última llamada de este chat)."
+                  if measured else "Aún no hay una medición de Ollama en este chat.")
+        self.context_label.setToolTip(detail + f"\nVentana solicitada {self.context_tokens:,}. "
+                                     "La ventana activa corresponde al modelo cargado en Ollama. "
+                                     "Puedes ajustarla en Context settings.")
+
     def _task_diagnostic(self, metadata: dict):
+        keys = ("prompt_eval_count", "eval_count")
+        if all(type(metadata.get(k)) is int and metadata[k] >= 0 for k in keys):
+            self.chat["token_usage"] = {k: metadata[k] for k in keys}
+            self._render_context()
         records = self.chat.setdefault("diagnostics", [])
         records.append({**metadata, "elapsed_seconds": round(time.monotonic() - self._task_started, 1)})
         self.chat["diagnostics"] = records[-10:]
@@ -2751,6 +2837,13 @@ class ChatWindow(QMainWindow):
             self.current_message.set_text("Preparing a compact proposal…")
 
     def _complete(self, result: dict):
+        if "_remaining_batches" in result:
+            self._remaining_batches = result["_remaining_batches"]
+        if result.get("_preserved"):
+            self._omitted_delete = True
+            if result.get("changes") or result.get("_creation_verified"):
+                self._add_message("assistant", "⚠ " + result["_preserved"])
+                self._set_final("Revisando solo las operaciones independientes…")
         if self.cancelled:
             if result.get("_ledger_unit") and self.active_task:
                 self.active_task.pause("The user stopped the block before applying it.")
@@ -2767,8 +2860,8 @@ class ChatWindow(QMainWindow):
             self._ledger_running = True
             self._start_next_unit()
             return
-        used = result.get("_context_tokens_used") or int(result.get("_context_chars", 0)) // 2
-        self.context_label.setText(f"Context ~{used:,} / {self.context_tokens:,}")
+        if result.get("_ollama"):
+            self._task_diagnostic(result["_ollama"])
         response = result.get("message", "")
         if not isinstance(response, str):
             response = ""
@@ -2809,7 +2902,9 @@ class ChatWindow(QMainWindow):
         else:
             self._set_final(response or "I did not receive a response.")
             self._remember(response or "Empty response.")
-            if result.get("_creation_verified"):
+            if result.get("_preserved"):
+                self._advance_checkout = bool(self._checkout_run)
+            elif result.get("_creation_verified"):
                 self._checkout_verified()
             elif self._checkout_run and response and re.match(
                     r"(?i)^(?:analiza|revisa|explica|busca|analyze|review|explain|find)\b", self.last_prompt):
@@ -2842,11 +2937,13 @@ class ChatWindow(QMainWindow):
             self._ledger_running = False
             self._set_final("The proposal was canceled; no files were changed.")
             self._checkout_run = None
+            self._remaining_batches = []
             self._remember("The proposal was canceled.")
             self._set_processing(False)
             self._release_task_access()
 
     def _apply_proposal(self, plan, ledger):
+        self._batch_success = False
         if ledger:
             try:
                 ledger.applying()
@@ -2908,7 +3005,8 @@ class ChatWindow(QMainWindow):
         if report.get("reference_review"):
             self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")
-        if not self._ledger_running:
+        self._batch_success = True
+        if not self._ledger_running and not self._remaining_batches:
             self._checkout_verified()
         if self._ledger_running and self.active_task and self.active_task.verification_error:
             self._set_final("The block changes were applied and backed up, but verification did not finish:\n\n" + self.active_task.verification_error)
@@ -2932,6 +3030,14 @@ class ChatWindow(QMainWindow):
         if self._ledger_running and self.active_task:
             self._start_next_unit()
             return
+        if self._batch_success and self._remaining_batches and not self.cancelled:
+            batch = self._remaining_batches.pop(0)
+            self.current_message = self._add_message("assistant", "Verificando el siguiente paso…")
+            self._complete({"kind": "proposal", "message": "Continuar estructura del proyecto",
+                            "changes": batch})
+            if self._pending_change or self.change_worker:
+                return
+        self._remaining_batches = []
         self._set_processing(False)
         self._refresh_undo()
         if self.worker is None:
@@ -3020,6 +3126,7 @@ class ChatWindow(QMainWindow):
         self.workspace.state.setdefault("settings", {}).update(context_turns=self.context_turns, context_tokens=self.context_tokens, chunk_tasks=self.chunk_tasks)
         self.workspace.state["settings"].update(repository_intelligence=self.files.repository_enabled, map_tokens=dialog.map_budget.value(), allow_lsp=dialog.lsp_check.isChecked())
         self.workspace.save()
+        self._render_context()
         self._check_status()
 
     def open_settings(self):
@@ -3064,6 +3171,7 @@ class ChatWindow(QMainWindow):
             return
         self.status_worker = OllamaStatusWorker(self.client, self.model)
         self.status_worker.placement.connect(self._show_placement)
+        self.status_worker.context.connect(self._context_status)
         self.status_worker.status.connect(self._update_status)
         self.status_worker.start()
 
@@ -3073,6 +3181,7 @@ class ChatWindow(QMainWindow):
 
     def _update_status(self, online: bool, models: list):
         if not online or self.model not in models:
+            self._context_status(0, 0)
             self._show_placement("", "")
         if not online:
             self.status_label.setObjectName("statusOffline")
@@ -3108,7 +3217,7 @@ class ChatWindow(QMainWindow):
             event.ignore()
             return
         if self.status_worker and self.status_worker.isRunning():
-            self.status_worker.wait(3500)
+            self.status_worker.wait(4500)
         self._save_chat()
         event.accept()
 

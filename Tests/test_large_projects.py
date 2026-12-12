@@ -241,7 +241,7 @@ def test_full_access_uses_prompt_folder_and_new_chat_clears_all_context(tmp_path
     window.new_chat()
     assert window.client is not previous_client and not window.conversation
     assert not window.active_task and window.current_message is None
-    assert "Context ~0" in window.context_label.text() and not window.chat["use_memory"]
+    assert "Última consulta —" in window.context_label.text() and not window.chat["use_memory"]
     window.client = Client()
     window.composer.setPlainText("Solo saluda")
     window.send_prompt()

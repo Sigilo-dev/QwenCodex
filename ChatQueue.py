@@ -62,6 +62,9 @@ class ChatQueue(QObject):
 
     @Slot(dict)
     def _completed(self, result):
+        usage = result.get("_usage")
+        if usage:
+            self.jobs[0][0]["token_usage"] = usage
         self.result = ("Ready", result["message"])
 
     @Slot(str)

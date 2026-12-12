@@ -471,6 +471,7 @@ class TaskBlockWorker(QThread):
 
     def run(self):
         try:
+            usage = {}
             unit = self.ledger.current()
             expected = {raw: self.ledger.state["latest_hashes"].get(raw, digest)
                         for raw, digest in unit.get("planned_hashes", self.ledger.state["latest_hashes"]).items()}
@@ -500,6 +501,7 @@ class TaskBlockWorker(QThread):
                     review = self.client.chat(messages, self.model, self.context_tokens, schema=REVIEW_SCHEMA)
                     if not isinstance(review.get("summary"), str) or not isinstance(review.get("uncertainties"), list):
                         raise FileAccessError("The block review did not return a valid public summary.")
+                    usage = review.get("_ollama", {})
                     prompt_tokens = max(prompt_tokens, review.get("_ollama", {}).get("prompt_eval_count", 0) or 0)
                     notes, rejected = [], 0
                     for item in review["uncertainties"][:3]:
@@ -542,7 +544,7 @@ class TaskBlockWorker(QThread):
             if any(review.get("unverified_warnings") for review in unit["reviews"]):
                 message += "\n\nQwen returned warnings without verifiable evidence; the incident is recorded in Task.md. Review the full diff."
             self.completed.emit({"kind": "proposal", "message": message, "changes": operations, "_plan": plan,
-                                 "_ledger_unit": True, "_context_chars": context_chars, "_context_tokens_used": prompt_tokens})
+                                 "_ledger_unit": True, "_ollama": usage, "_context_chars": context_chars, "_context_tokens_used": prompt_tokens})
         except Exception as exc:
             try:
                 self.ledger.pause(str(exc))
