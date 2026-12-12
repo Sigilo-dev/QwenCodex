@@ -157,6 +157,7 @@ class FileOperations:
         self.cancelled = lambda: False
         self.task_scopes = ()
         self.authorization_handler = None
+        self.blocked_checkouts = ()
 
     def request_access(self, path: Path, reason="access") -> bool:
         """The UI owns the decision; a worker can only request it and wait."""
@@ -227,6 +228,9 @@ class FileOperations:
         if any(is_link(parent) for parent in (raw, *raw.parents)):
             raise FileAccessError(f"Access through symbolic links or junctions is blocked: {raw}")
         resolved = self.resolve_path(path)
+        if any(resolved == blocked or resolved.is_relative_to(blocked) or blocked.is_relative_to(resolved)
+               for blocked in self.blocked_checkouts):
+            raise FileAccessError(f"Destino no verificado para esta tarea: {resolved}")
         for index, part in enumerate(resolved.parts):
             if part.casefold() == "localworkspace" and (
                     index + 1 >= len(resolved.parts) or resolved.parts[index + 1].casefold() != "projects"):
@@ -591,6 +595,16 @@ class FileOperations:
             raise FileAccessError(f"Destination folder does not exist: {parent}")
         if path.parent.is_symlink():
             raise FileAccessError(f"Cannot write inside a folder that is a symbolic link: {path.parent}")
+
+    def creation_verified(self, item):
+        """A path alone is not evidence that a requested file has the right content."""
+        path = self._model_path(item.get("path", ""))
+        self.require_task_scope(path)
+        if item["operation"] == "mkdir":
+            return path.is_dir()
+        content = item.get("new_text")
+        return (item["operation"] == "create" and isinstance(content, str)
+                and path.is_file() and self.read_bytes(path) == encode_text(content, "utf-8", "\n"))
 
     def prepare_changes(self, changes: list[dict], label="Proposed changes", on_progress=None) -> PreparedChanges:
         from RepositoryIntelligence import expand_operations, validate_syntax

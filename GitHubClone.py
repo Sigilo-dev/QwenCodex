@@ -316,20 +316,90 @@ class GitHubCloneProposalWorker(QThread):
             self.failed.emit(str(exc))
 
 
-def verified_checkout(path: Path, repo: GitHubRepository) -> bool:
-    """Check local metadata without executing Git in an existing, untrusted folder."""
+def checkout_problem(path: Path, repo: GitHubRepository) -> str:
+    """Inspect only the checkout's own metadata. Never run Git in an existing folder."""
     meta = path / ".git"
     try:
-        if any(is_link(p) for p in (path, meta, meta / "config", meta / "HEAD")):
-            return False
-        if not (meta / "HEAD").is_file() or (meta / "config").stat().st_size > 262144:
-            return False
+        if any(is_link(p) for p in (path, *path.parents, meta, meta / "config", meta / "HEAD")):
+            return "enlace o redirección de carpeta"
+        if not path.is_dir():
+            return "la ruta no es una carpeta"
+        if not (meta / "HEAD").is_file() or not (meta / "config").is_file():
+            return "faltan los metadatos Git del repositorio"
+        if (meta / "config").stat().st_size > 262144 or not 0 < (meta / "HEAD").stat().st_size <= 4096:
+            return "metadatos Git incompletos o no válidos"
         config = configparser.RawConfigParser(strict=False, allow_no_value=True)
-        config.read(meta / "config", encoding="utf-8")
-        origin = config.get('remote "origin"', "url")
-        return validate_github_url(origin).url.casefold() == repo.url.casefold()
+        config.read(meta / "config", encoding="utf-8-sig")
+        origin = config.get('remote "origin"', "url").strip().strip('"')
+        # Normalize existing SSH remotes only. Downloads still require validated HTTPS.
+        origin = re.sub(r"(?i)^(?:git@github\.com:|ssh://git@github\.com(?::22)?/)",
+                        "https://github.com/", origin)
+        actual = validate_github_url(origin)
+        if actual.url.casefold() != repo.url.casefold():
+            return "el origen Git no coincide con el solicitado"
+        return ""
     except (OSError, UnicodeError, configparser.Error, GitHubCloneError, AttributeError):
-        return False
+        return "no se pudo verificar el origen Git"
+
+
+def verified_checkout(path: Path, repo: GitHubRepository) -> bool:
+    return not checkout_problem(path, repo)
+
+
+class CheckoutPlan:
+    """One pass per destination. Recheck the filesystem before handing paths to the editor."""
+
+    def __init__(self, root, repositories):
+        self.targets = {root / repo.name: repo for repo in repositories}
+        if len(self.targets) != len(repositories):
+            raise GitHubCloneError("Hay varios repositorios con el mismo destino.")
+        self.pending = []
+        self.ready = []
+        self.blocked = []
+        self.rows = []
+        for path, repo in self.targets.items():
+            if path.exists() or is_link(path):
+                self._check(path, repo, "ya clonado")
+            else:
+                self.pending.append(repo)
+
+    def _check(self, path, repo, status):
+        reason = checkout_problem(path, repo)
+        if reason:
+            self.blocked.append(path)
+            self.rows.append(f"⚠ {path} — {reason}. Se conserva sin cambios.")
+        else:
+            self.ready.append(path)
+            self.rows.append(f"✓ {path} — {status}, origen verificado.")
+
+    def finish(self, successes):
+        downloaded = set(map(Path, successes))
+        existing = set(self.ready)
+        self.ready.clear()
+        self.blocked.clear()
+        self.rows.clear()
+        for path, repo in self.targets.items():
+            if path in existing or path in downloaded:
+                self._check(path, repo, "clonado" if path in downloaded else "ya clonado")
+            else:
+                self.blocked.append(path)
+                self.rows.append(f"⚠ {path} — no se completó este destino.")
+
+    def summary(self):
+        return (f"**Repositorios verificados · {len(self.ready)}/{len(self.targets)}**\n\n"
+                + "\n".join(f"- {row}" for row in self.rows))
+
+
+def checkout_steps(prompt):
+    """Separate explicit numbered instructions, keeping free-form constraints together."""
+    task = clone_followup(prompt)
+    if not task:
+        return []
+    parts = re.split(r"(?im)^\s*(?:paso\s+|step\s+)?\d{1,2}[.):\-]\s+", task)
+    steps = [part.strip() for part in parts if part.strip()]
+    if 1 <= len(steps) <= 20 and all(_ACTION.match(step) for step in steps):
+        return steps
+    return [task.strip()]
 
 
 class GitHubCloneWorker(QThread):

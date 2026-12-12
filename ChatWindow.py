@@ -35,7 +35,7 @@ from GitHubClone import (
     GitHubCloneError,
     GitHubCloneWorker,
     GitHubCloneProposalWorker,
-    extract_destination_folder, clone_candidates, validate_clone_root, clone_followup,
+    extract_destination_folder, clone_candidates, validate_clone_root, CheckoutPlan, checkout_steps,
     extract_github_repositories,
     parse_clone_proposal, verified_checkout,
 )
@@ -1017,6 +1017,14 @@ class ProjectTaskWorker(QThread):
                         if path not in snapshots or not self.files.prompt_names_file(self.prompt, path):
                             raise FileAccessError("Only files explicitly named and read in this task can be deleted.")
                         item["expected_sha256"] = snapshots[path]
+                if (self.after_clone and not self.ledger
+                        and all(item.get("operation") in {"mkdir", "create"} for item in result["changes"])):
+                    pending = [item for item in result["changes"] if not self.files.creation_verified(item)]
+                    if not pending:
+                        self.completed.emit({"kind": "reply", "message": "✓ Ya existe lo solicitado. No se sobrescribió nada.",
+                                             "changes": [], "_creation_verified": True})
+                        return
+                    result["changes"] = pending
                 if not self.ledger and self.task_store and any(item.get("operation") == "replace_all" for item in result["changes"]):
                     workspace, chat_id = self.task_store
                     roots = [self.files.require_authorized(path) for path in self.requested_paths] or [self.files.working_root]
@@ -1120,7 +1128,9 @@ class ChatWindow(QMainWindow):
         self.clone_message: MessageWidget | None = None
         self.clone_root: Path | None = None
         self._clone_next = None
-        self.clone_skipped: list[str] = []
+        self._checkout_plan = None
+        self._checkout_run = None
+        self._advance_checkout = False
         self.last_prompt = ""
         self._chat_navigation: list[str] = []
         self._chat_navigation_index = -1
@@ -1986,8 +1996,10 @@ class ChatWindow(QMainWindow):
             else:
                 self._add_message("assistant", message)
             self._remember("Completed.")
+            if not self.active_task.verification_error and entries:
+                self._checkout_verified()
             self._set_processing(False)
-            self._release_task_access()
+            self._end_project_step()
             return
         if self.current_message:
             self.current_message.set_activity("")
@@ -2026,7 +2038,7 @@ class ChatWindow(QMainWindow):
     def _unit_finished(self, worker):
         if self.unit_worker is worker:
             self.unit_worker = None
-        if not self._pending_change and not self._ledger_running and self.change_worker is None:
+        if not self._pending_change and not self._ledger_running and self.change_worker is None and self.worker is None:
             self._set_processing(False)
             self._release_task_access()
         worker.deleteLater()
@@ -2331,6 +2343,8 @@ class ChatWindow(QMainWindow):
         if not prompt:
             return
         self._release_task_access()
+        self._checkout_run = None
+        self._advance_checkout = False
         self.cancelled = False
         if len(prompt) > int(self.context_tokens * 1.5):
             self._add_message(
@@ -2506,65 +2520,26 @@ class ChatWindow(QMainWindow):
             root = root.parent
         if root.is_relative_to(self.workspace.root) and not root.is_relative_to(self.workspace.projects_dir):
             raise GitHubCloneError("Choose a folder outside private chat storage.")
-        destinations = [root / repository.name for repository in repositories]
-        normalized = [str(path).casefold() for path in destinations]
-        if len(set(normalized)) != len(normalized):
-            raise GitHubCloneError("The list contains repositories with the same destination folder name.")
-        pending, skipped = [], []
-        for repository, destination in zip(repositories, destinations):
-            if destination.exists() or is_link(destination):
-                reason = ("matching GitHub origin" if verified_checkout(destination, repository)
-                          else "occupied or different origin — choose another folder")
-                skipped.append(f"{destination} ({reason})")
-            else:
-                pending.append(repository)
-
-        followup = clone_followup(prompt)
-        if (not pending and len(repositories) == 1 and followup
-                and verified_checkout(destinations[0], repositories[0])):
-            project = destinations[0]
-            if self.access_mode != "full" and QMessageBox.question(
-                    self, "Repositorio existente",
-                    f"El origen coincide. ¿Continuar con tu solicitud en {project} sin volver a clonar?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                if recorded:
-                    self._finish_clone_notice("Solicitud cancelada.", "Cancelled.")
-                return
+        plan = CheckoutPlan(root, repositories)
+        pending = plan.pending
+        steps = checkout_steps(prompt)
+        if not pending:
             if not recorded:
                 self.last_prompt = prompt
                 self._add_message("user", prompt)
+                self.clone_message = self._add_message("assistant", "Verificando repositorios…")
                 self.composer.clear()
-            self._finish_clone_notice(f"Repositorio existente verificado · {project}", "Using existing checkout.")
-            self._clone_next = (followup, (project,))
+            self._checkout_plan = plan
+            self._clone_finished([], [])
             self._finish_clone_workers_if_idle()
             return
 
-        if not pending:
-            lines = "\n".join(f"- `{path}`" for path in skipped)
-            message = "**No repositories cloned**\n\nAll of these destinations already exist; nothing was overwritten.\n\n" + lines
-            if not recorded:
-                self.last_prompt = prompt
-                self._add_message("user", prompt)
-                self._add_message("assistant", message)
-                self.clone_message = None
-                self.composer.clear()
-                self._remember("All destinations already existed; none were overwritten.")
-            else:
-                self._finish_clone_notice(message, "All destinations already existed.")
-            return
-
         repo_lines = "\n".join(
-            f"- {repository.url}\n  -> {root / repository.name}"
-            for repository in pending
+            f"- {repository.url}\n  -> {root / repository.name}" for repository in pending
         )
-        skipped_text = ""
-        if skipped:
-            skipped_text = "\n\nSkipped because they already exist:\n" + "\n".join(
-                f"- {path}" for path in skipped
-            )
-        if followup:
-            skipped_text += "\nDespués de clonar, se revisarán los cambios solicitados con el modo de aprobación actual."
+        skipped_text = "\n\n" + "\n".join(plan.rows) if plan.rows else ""
+        if steps:
+            skipped_text += "\nSe continuará con los repositorios verificados según el modo de aprobación actual."
         confirmation = CloneConfirmationDialog(len(pending), root, repo_lines, skipped_text, self)
         external = not root.is_relative_to(self.files.working_root or self.workspace.projects_dir)
         review = self.access_mode != "full" and (recorded or needs_approval(self.access_mode, external=external, clone=True))
@@ -2583,7 +2558,7 @@ class ChatWindow(QMainWindow):
             self.clone_message = self._add_message("assistant", "Preparing to clone…")
             self.composer.clear()
             self._set_processing(True)
-        self.clone_skipped = skipped
+        self._checkout_plan = plan
         self.clone_root = root
         self.clone_worker = GitHubCloneWorker(root, pending, self)
         self.clone_worker.progress.connect(self._clone_progress)
@@ -2631,50 +2606,38 @@ class ChatWindow(QMainWindow):
 
     def _clone_progress(self, text: str):
         if self.clone_message:
-            self.clone_message.set_text(f"{text}\n\nDownloaded files are not executed.")
+            rows = self._checkout_plan.rows if self._checkout_plan else []
+            self.clone_message.set_text("\n\n".join([*rows, text, "Downloaded files are not executed."]))
             self._scroll_to_bottom()
 
     def _clone_finished(self, successes: list[str], errors: list[str]):
-        for path in successes:
-            self.workspace.add_project(Path(path))
-        self._refresh_navigation()
-        lines = [f"- Cloned {len(successes)} repository/repositories."]
-        if len(successes) == 1 and not errors and not self.clone_skipped:
-            project = Path(successes[0])
+        plan = self._checkout_plan
+        if plan is None:
+            return
+        plan.finish(successes)
+        for project in plan.ready:
+            self.workspace.add_project(project)
+        if plan.ready:
+            project = plan.ready[0]
             self.files.working_root = project
             self.chat["project"] = str(project)
             self.project_granted = project.is_relative_to(self.workspace.projects_dir)
             self._show_working_folder()
-            lines.append("- Selected as the working folder for this chat.")
-        if self.clone_skipped:
-            lines.append(f"- Skipped {len(self.clone_skipped)} existing destination(s); nothing was overwritten.")
+        self._refresh_navigation()
+        summary = plan.summary()
         if errors:
-            lines.append(f"- {len(errors)} error(s):")
-        if successes:
-            lines.extend(["", "**Clonados**", *[f"- `{path}`" for path in successes]])
-        if self.clone_skipped:
-            lines.extend(["", "**Omitidos**", *[f"- `{path}`" for path in self.clone_skipped]])
-        if errors:
-            lines.extend(["", "**Errors**", *[f"- {error}" for error in errors]])
-        followup = clone_followup(self.last_prompt)
-        if followup and not self.cancelled:
-            if successes and not errors and not self.clone_skipped:
-                self._clone_next = (followup, tuple(map(Path, successes)))
-                lines.append("Continuando con el resto de la solicitud…")
-            else:
-                lines.append("La clonación no se completó para todos los destinos. No se iniciaron cambios.")
-        lines.extend(["", "No commands from the repositories were executed."])
-        if successes and not errors:
-            heading = "Cloning complete"
-        elif successes:
-            heading = "Partially cloned"
-        else:
-            heading = "No repositories cloned"
-        summary = f"**{heading}**\n\n" + "\n".join(lines)
+            summary += "\n\n" + "\n".join(f"- {error}" for error in errors)
+        steps = checkout_steps(self.last_prompt)
+        if self.cancelled:
+            summary += "\n\nSolicitud detenida."
+        elif steps and plan.ready:
+            self._clone_next = (steps, plan)
+            summary += "\n\nContinúo con los pasos pendientes en los repositorios verificados."
+        elif steps:
+            summary += "\n\nNo hay un repositorio verificado donde continuar."
         if self.clone_message:
             self.clone_message.set_text(summary)
-        remembered = f"{len(successes)} cloned, {len(self.clone_skipped)} skipped, {len(errors)} errors."
-        self._remember(remembered)
+        self._remember(summary)
         self._scroll_to_bottom()
 
     def _clone_plan_worker_finished(self):
@@ -2692,24 +2655,70 @@ class ChatWindow(QMainWindow):
         continuation, self._clone_next = self._clone_next, None
         self.clone_message = None
         self.clone_root = None
-        self.clone_skipped = []
+        self._checkout_plan = None
         self._set_processing(False)
         self.composer.setFocus()
         self._refresh_undo()
         self._release_task_access()
         if continuation and not self.cancelled:
-            prompt, projects = continuation
+            steps, plan = continuation
+            self._checkout_run = {"steps": steps, "plan": plan, "index": 0}
+            self._next_checkout_step()
+
+    def _next_checkout_step(self):
+        run = self._checkout_run
+        if not run or self.cancelled:
+            self._checkout_run = None
+            return
+        plan = run["plan"]
+        projects = []
+        self.files.blocked_checkouts = tuple(plan.blocked)
+        for project in plan.ready:
             try:
-                for project in projects:
-                    if validate_clone_root(project) != project or not project.is_dir():
-                        raise FileAccessError(f"Repositorio no disponible: {project}")
-                    self.files.authorize_root(project)
-                self._start_project_request(prompt, checkouts=projects)
-            except (GitHubCloneError, FileAccessError, OSError) as exc:
-                self._add_message("assistant", f"No pude continuar en el repositorio: {exc}")
-                self._remember(str(exc))
-                self._release_task_access()
-                self._set_processing(False)
+                if not verified_checkout(project, plan.targets[project]):
+                    raise FileAccessError(f"El origen de {project} ya no se puede verificar.")
+                self.files.authorize_root(project)
+                projects.append(project)
+            except (FileAccessError, OSError) as exc:
+                self.files.blocked_checkouts += (project,)
+                self._add_message("assistant", f"⚠ {exc}")
+        while projects and run["index"] < len(run["steps"]):
+            step = run["steps"][run["index"]]
+            run["index"] += 1
+            number = f'{run["index"]}/{len(run["steps"])}'
+            # Never redirect an instruction naming only a blocked repo to a sibling.
+            def named(path):
+                return re.search(r"(?i)(?<![\w.-])" + re.escape(path.name) + r"(?![\w.-])", step)
+            selected = [p for p in projects if named(p)]
+            if not selected and any(named(p) for p in self.files.blocked_checkouts):
+                self._add_message("assistant", f"⚠ Paso {number} pendiente por destino no verificado.")
+                continue
+            try:
+                self._start_project_request(step, checkouts=selected or projects)
+                self._task_progress(f"Paso {number} · Revisando archivos…")
+                return
+            except (FileAccessError, OSError) as exc:
+                self._add_message("assistant", f"⚠ Paso {number} detenido. {exc}")
+                break
+        self._checkout_run = None
+        self._remember("")
+        self._release_task_access()
+        self._set_processing(False)
+
+    def _checkout_verified(self):
+        run = self._checkout_run
+        if run and not self.cancelled:
+            self._add_message("assistant", f'✓ Paso {run["index"]}/{len(run["steps"])} verificado · {run["steps"][run["index"]-1][:160]}')
+            self._remember("")
+            self._advance_checkout = True
+
+    def _end_project_step(self):
+        advance, self._advance_checkout = self._advance_checkout, False
+        self._release_task_access()
+        if advance and self._checkout_run and not self.cancelled:
+            self._next_checkout_step()
+        else:
+            self._checkout_run = None
 
     def _bounded_history(self) -> list[dict[str, str]]:
         from RepositoryIntelligence import ContextManager
@@ -2800,6 +2809,11 @@ class ChatWindow(QMainWindow):
         else:
             self._set_final(response or "I did not receive a response.")
             self._remember(response or "Empty response.")
+            if result.get("_creation_verified"):
+                self._checkout_verified()
+            elif self._checkout_run and response and re.match(
+                    r"(?i)^(?:analiza|revisa|explica|busca|analyze|review|explain|find)\b", self.last_prompt):
+                self._advance_checkout = True
 
     def _show_change_preview(self, plan, ledger):
         panel = DiffPreviewPanel(plan, self.current_message)
@@ -2827,6 +2841,7 @@ class ChatWindow(QMainWindow):
                 ledger.pause("The user canceled the current block preview.")
             self._ledger_running = False
             self._set_final("The proposal was canceled; no files were changed.")
+            self._checkout_run = None
             self._remember("The proposal was canceled.")
             self._set_processing(False)
             self._release_task_access()
@@ -2893,6 +2908,8 @@ class ChatWindow(QMainWindow):
         if report.get("reference_review"):
             self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")
+        if not self._ledger_running:
+            self._checkout_verified()
         if self._ledger_running and self.active_task and self.active_task.verification_error:
             self._set_final("The block changes were applied and backed up, but verification did not finish:\n\n" + self.active_task.verification_error)
             self._ledger_running = False
@@ -2916,8 +2933,9 @@ class ChatWindow(QMainWindow):
             self._start_next_unit()
             return
         self._set_processing(False)
-        self._release_task_access()
         self._refresh_undo()
+        if self.worker is None:
+            self._end_project_step()
 
     def _set_final(self, text: str):
         if self.current_message:
@@ -2952,9 +2970,10 @@ class ChatWindow(QMainWindow):
             finished.deleteLater()
         self._refresh_undo()
         if not self._pending_change and not task_active and self.change_worker is None:
-            self._release_task_access()
+            self._end_project_step()
 
     def _release_task_access(self):
+        self.files.blocked_checkouts = ()
         self.files.lsp_approved = False
         self.files.task_scopes = ()
         self.files.authorized_roots = [self.workspace.projects_dir]

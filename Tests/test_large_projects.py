@@ -273,7 +273,9 @@ def test_full_mode_clones_in_its_selected_scope_without_repeated_approval(tmp_pa
             paths = []
             for repo in self.repos:
                 target = self.root / repo.name
-                target.mkdir()
+                (target / ".git").mkdir(parents=True)
+                (target / ".git" / "HEAD").write_text("ref: refs/heads/main")
+                (target / ".git" / "config").write_text('[remote "origin"]\nurl = ' + repo.url)
                 paths.append(str(target))
             self.finished_cloning.emit(paths, [])
             self.finished.emit()
