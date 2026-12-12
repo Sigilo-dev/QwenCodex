@@ -252,3 +252,50 @@ def test_clone_worker_revalidates_repository_before_git(tmp_path):
     root.mkdir()
     with pytest.raises(GitHubCloneError):
         GitHubCloneWorker(root, [GitHubRepository("https://evil.test/owner/repo", "repo")])
+
+@pytest.mark.parametrize("template", [r"\{nombre-repo}", "{nombre-repo}", "/{repo}", r"\<nombre-repo>", ""])
+def test_clone_label_selects_original_even_before_folder_exists(tmp_path, template):
+    root = tmp_path / "originales"
+    prompt = (f"Clona https://github.com/example/repo\nOriginal clonado: {root}{template}\n"
+              f"Copia modificada: {tmp_path / 'otros'}")
+    assert extract_destination_folder(prompt) == root
+    assert not root.exists()
+
+
+def test_new_folder_with_spaces_and_ambiguous_paths(tmp_path):
+    root = tmp_path / "una carpeta nueva"
+    assert extract_destination_folder(f'Clona en "{root}" y analiza') == root
+    assert extract_destination_folder(f"Destino: {root}") == root
+    assert extract_destination_folder(f"git clone https://github.com/a/b {root}") == root
+    with pytest.raises(GitHubCloneError):
+        extract_destination_folder(f"{root}\n{tmp_path / 'other'}")
+
+
+def test_nested_creation_after_approval_and_cancellation(tmp_path, monkeypatch):
+    root = tmp_path / "new" / "nested"
+    repo = validate_github_url("https://github.com/example/repo")
+    monkeypatch.setattr(GitHubClone.shutil, "which", lambda _: "git")
+    worker = GitHubCloneWorker(root, [repo])
+    worker.cancel()
+    worker.run()
+    assert not root.exists()
+
+    class Process:
+        stdout = []
+        def __init__(self, command, **kwargs):
+            make_checkout(command)
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(GitHubClone.subprocess, "Popen", Process)
+    GitHubCloneWorker(root, [repo]).run()
+    assert (root / "repo" / ".git" / "HEAD").is_file()
+
+
+def test_block_invalid_destination(tmp_path):
+    with pytest.raises(GitHubCloneError):
+        GitHubClone.validate_clone_root(tmp_path / ".git" / "new")
+    (tmp_path / "file").touch()
+    with pytest.raises(GitHubCloneError):
+        GitHubClone.validate_clone_root(tmp_path / "file" / "new")

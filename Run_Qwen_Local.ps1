@@ -24,6 +24,10 @@ try {
     }
 
     if (-not $apiReady) {
+        $env:OLLAMA_FLASH_ATTENTION = "1"
+        $env:OLLAMA_KV_CACHE_TYPE = "q8_0"
+        $env:OLLAMA_NUM_PARALLEL = "1"
+        $env:OLLAMA_MAX_LOADED_MODELS = "1"
         if (Test-Path -LiteralPath $ollama) {
             New-Item -ItemType Directory -Path $models -Force | Out-Null
             $env:OLLAMA_MODELS = $models

@@ -15,6 +15,10 @@ python -m venv .venv
 
 The one-time installer resumes the 6,642,546,528-byte GGUF download in `downloads/`, verifies its SHA-256 and imports it into the running Ollama server. Allow space for the download and the imported weights. For a bundled engine, run its server with `OLLAMA_MODELS` set to the checkout's `models` directory and use `.\Install-Model.ps1 -Ollama .\OllamaRuntime\ollama.exe`. Only one server can own port 11434. The app uses the server already listening there.
 
+## GPU and context
+
+The bundled Ollama server requests Flash Attention, an 8-bit KV cache and one inference slot to avoid allocating multiple contexts. Ollama places layers according to available VRAM. A larger context may require some CPU/RAM placement. An already running external server keeps its own configuration. The model label reports the GPU share from /api/ps when loaded. Hover for the allocation and context length. These measurements exclude general process memory.
+
 ## Independent chats and tool limits
 
 1. Choose a project and type an analysis request. Click **Queue analysis** instead of Enter. Continue working or queue another review. Each task uses its own client, authorized project and message history. Project notes and previous chats are excluded.
@@ -75,7 +79,7 @@ Large rename/search tasks can use **Plan by blocks**. Python inventories matches
 
 ## GitHub cloning
 
-The app accepts up to 20 canonical HTTPS GitHub repository URLs per task. Cloning uses a fixed `git clone` invocation with isolated Git configuration, hooks and external filters disabled, and local protocols blocked. Git Credential Manager already installed alongside the selected Git may be used. Use an existing parent directory, e.g. `Clona https://github.com/Sigilo-dev/QwenCodex en "E:\My Projects"`. A single successful clone becomes the working folder. The worker checks fatal output even with exit code zero, verifies HEAD and the origin URL, and attempts each destination once. Existing destinations are skipped. Clones stage in a temporary folder and are moved into place only when complete. Chat data and backups stay private in `LocalWorkspace`.
+The app accepts up to 20 canonical HTTPS GitHub repository URLs per task. Cloning uses a fixed `git clone` invocation with isolated Git configuration, hooks and external filters disabled, and local protocols blocked. Git Credential Manager already installed alongside the selected Git may be used. Use a new or existing parent directory, e.g. `Clona https://github.com/Sigilo-dev/QwenCodex en "E:\My Projects"`. Missing parent directories are created after approval. With multiple paths, label the intended base as "Original clonado: E:/Repos/{nombre-repo}". The real repository name replaces the final placeholder. Any separate working-copy path is ignored during cloning. Quote paths with spaces when adding instructions on the same line. A single successful clone becomes the working folder. The worker checks fatal output even with exit code zero, verifies HEAD and the origin URL, and attempts each destination once. Existing destinations are skipped. Clones stage in a temporary folder and are moved into place only when complete. Chat data and backups stay private in `LocalWorkspace`.
 
 ## Development
 
@@ -87,6 +91,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.0.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.1.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

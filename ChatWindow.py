@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QTextBrowser,
     QListWidget, QListWidgetItem, QComboBox, QCheckBox,
     QToolButton, QVBoxLayout, QWidget,
-    QSizeGrip,
+    QSizeGrip, QInputDialog,
 )
 
 from ChangeHistory import ChangeHistory
@@ -35,7 +35,7 @@ from GitHubClone import (
     GitHubCloneError,
     GitHubCloneWorker,
     GitHubCloneProposalWorker,
-    extract_destination_folder,
+    extract_destination_folder, clone_candidates, validate_clone_root,
     extract_github_repositories,
     parse_clone_proposal, verified_checkout,
 )
@@ -633,7 +633,8 @@ class RenameChatDialog(FloatingDialog):
 class CloneConfirmationDialog(FloatingDialog):
     def __init__(self, count: int, root: Path, repository_lines: str, skipped_text: str, parent=None):
         super().__init__("Confirm GitHub clones", "folder", parent, (560, 310))
-        message = QLabel(f"Clone {count} repository/repositories into:\n{root}")
+        action = "Create folder and clone" if not root.exists() else "Clone"
+        message = QLabel(f"{action} {count} repository/repositories into:\n{root}")
         message.setWordWrap(True)
         self.body_layout.addWidget(message)
         detail = QLabel(
@@ -1095,7 +1096,7 @@ class ChatWindow(QMainWindow):
         self._refresh_undo()
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._check_status)
-        self._status_timer.start(12000)
+        self._status_timer.start(4000)
         QTimer.singleShot(150, self._check_status)
         last_chat = self.workspace.state.get("last_chat")
         if last_chat:
@@ -1284,7 +1285,7 @@ class ChatWindow(QMainWindow):
         self.context_label = QLabel("Context ~0 / 8,192")
         self.context_label.setObjectName("composerHint")
         toolbar.addWidget(self.context_label)
-        model = QLabel("DeepSeek 9B Q5_K_M")
+        self.model_label = model = QLabel("DeepSeek 9B Q5_K_M")
         model.setObjectName("modelLabel")
         toolbar.addWidget(model)
         self.send_button = QToolButton()
@@ -2342,23 +2343,20 @@ class ChatWindow(QMainWindow):
             repositories = extract_github_repositories(prompt)
             if re.search(r"(?i)(?<![\w])[a-z]:(?![\\/])\w", prompt):
                 raise GitHubCloneError("Incomplete Windows path. Include the slash after the drive letter, e.g. E:/OriginalLibraries.")
-            root = extract_destination_folder(prompt)
-            if root and len(repositories) == 1 and root.name.casefold() == repositories[0].name.casefold():
-                root = root.parent
-            if root is None and len(repositories) == 1:
-                paths = parse_prompt_paths(prompt)
-                if len(paths) == 1:
-                    target = Path(paths[0])
-                    if target.name.casefold() == repositories[0].name.casefold() and target.parent.is_dir():
-                        root = target.parent
-            if root is None and not parse_prompt_paths(prompt):
-                root = self.files.working_root or self.workspace.projects_dir
+            candidates = clone_candidates(prompt)
+            if len(candidates) > 1:
+                selected, ok = QInputDialog.getItem(self, "GitHub", "¿Dónde clonar el original?",
+                                                    [str(p) for p in candidates], 0, False)
+                if not ok:
+                    return
+                root = Path(selected)
+            else:
+                root = extract_destination_folder(prompt)
             if root is None:
-                raise GitHubCloneError(
-                    "Choose an existing Windows destination folder, for example `E:\\Washer Repos`."
-                )
-            if any(is_link(p) for p in (root, *root.parents)) or not root.is_dir():
-                raise GitHubCloneError("The destination folder does not exist or is a symbolic link.")
+                if parse_prompt_paths(prompt):
+                    raise GitHubCloneError("No pude identificar el destino. Usa una ruta como E:/Repos.")
+                root = self.files.working_root or self.workspace.projects_dir
+            root = validate_clone_root(root)
             if root.is_relative_to(self.workspace.root) and not root.is_relative_to(self.workspace.projects_dir):
                 raise GitHubCloneError("Chats and backups are private. Clone inside LocalWorkspace/Projects or choose another folder.")
         except (GitHubCloneError, OSError) as exc:
@@ -2406,7 +2404,7 @@ class ChatWindow(QMainWindow):
                 raise GitHubCloneError(
                     "Qwen could not identify the URLs with enough confidence. Paste `https://github.com/owner/repo` links into your request."
                 )
-            if not self.clone_root or not self.clone_root.is_dir():
+            if not self.clone_root:
                 raise GitHubCloneError("The destination folder is no longer available.")
             self._confirm_clone_request(
                 self.last_prompt, self.clone_root, repositories, recorded=True
@@ -2426,6 +2424,11 @@ class ChatWindow(QMainWindow):
 
     def _confirm_clone_request(self, prompt: str, root: Path,
                                repositories: list, recorded: bool):
+        root = validate_clone_root(root)
+        if len(repositories) == 1 and root.name.casefold() == repositories[0].name.casefold():
+            root = root.parent
+        if root.is_relative_to(self.workspace.root) and not root.is_relative_to(self.workspace.projects_dir):
+            raise GitHubCloneError("Choose a folder outside private chat storage.")
         destinations = [root / repository.name for repository in repositories]
         normalized = [str(path).casefold() for path in destinations]
         if len(set(normalized)) != len(normalized):
@@ -2919,11 +2922,18 @@ class ChatWindow(QMainWindow):
     def _check_status(self):
         if self.status_worker and self.status_worker.isRunning():
             return
-        self.status_worker = OllamaStatusWorker(self.client)
+        self.status_worker = OllamaStatusWorker(self.client, self.model)
+        self.status_worker.placement.connect(self._show_placement)
         self.status_worker.status.connect(self._update_status)
         self.status_worker.start()
 
+    def _show_placement(self, label, detail):
+        self.model_label.setText("DeepSeek 9B Q5_K_M" + (f" · {label}" if label else ""))
+        self.model_label.setToolTip(detail)
+
     def _update_status(self, online: bool, models: list):
+        if not online or self.model not in models:
+            self._show_placement("", "")
         if not online:
             self.status_label.setObjectName("statusOffline")
             self.status_label.setToolTip("Ollama is not ready: the local service is not responding at 127.0.0.1:11434.")
@@ -2958,7 +2968,7 @@ class ChatWindow(QMainWindow):
             event.ignore()
             return
         if self.status_worker and self.status_worker.isRunning():
-            self.status_worker.wait(2500)
+            self.status_worker.wait(3500)
         self._save_chat()
         event.accept()
 

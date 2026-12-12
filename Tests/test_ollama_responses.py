@@ -163,3 +163,10 @@ def test_worker_rejects_delete_if_file_changed_during_inference(tmp_path):
     worker.failed.connect(errors.append)
     worker.run()
     assert not results and errors and path.read_bytes() == b"# external change\n"
+
+def test_device_placement_uses_runtime_metrics():
+    from OllamaClient import allocation_label
+    assert allocation_label(dict(size=10, size_vram=10))[0] == "GPU 100%"
+    assert allocation_label(dict(size=10, size_vram=7))[0] == "GPU 70%"
+    assert allocation_label(dict(size=10, size_vram=0))[0] == "CPU"
+    assert allocation_label(dict(size=0, size_vram=0))[0] == ""

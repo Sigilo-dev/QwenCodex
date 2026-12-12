@@ -47,6 +47,19 @@ class OllamaClient:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise OllamaError("Ollama no está disponible en 127.0.0.1:11434.") from exc
 
+    def allocation(self, model):
+        """Read model placement only. No prompts or responses are requested."""
+        try:
+            req = urllib.request.Request(f"{self.base_url}/api/ps")
+            with self.opener.open(req, timeout=0.8) as response:
+                models = json.load(response)["models"]
+            for item in models:
+                if item.get("name") == model:
+                    return allocation_label(item)
+            return "", "Modelo en espera. Se carga al enviar una consulta."
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            return "", "No se pudo consultar la distribución de memoria."
+
     def chat(
         self,
         messages: list[dict[str, str]],
@@ -182,15 +195,32 @@ class OllamaClient:
             return None
 
 
+def allocation_label(item):
+    size = int(item["size"])
+    vram = int(item["size_vram"])
+    if size <= 0 or not 0 <= vram <= size:
+        return "", "Sin medición de memoria."
+    percent = vram * 100 // size
+    label = f"GPU {percent}%" if vram else "CPU"
+    detail = (f"{label} · VRAM {vram / 2**30:.2f} GiB · RAM {(size - vram) / 2**30:.2f} GiB"
+              f" · Contexto {item.get('context_length', '?')} tokens (según Ollama)")
+    return label, detail
+
+
 class OllamaStatusWorker(QThread):
+    placement = Signal(str, str)
     status = Signal(bool, list)
 
-    def __init__(self, client: OllamaClient):
+    def __init__(self, client: OllamaClient, model=""):
         super().__init__()
         self.client = client
+        self.model = model
 
     def run(self):
         try:
-            self.status.emit(True, self.client.check())
+            models = self.client.check()
+            self.status.emit(True, models)
+            if self.model in models:
+                self.placement.emit(*self.client.allocation(self.model))
         except OllamaError:
             self.status.emit(False, [])

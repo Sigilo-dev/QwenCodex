@@ -24,7 +24,9 @@ class LocalRuntime:
         if not executable.is_file():
             return
         env = os.environ.copy()
-        env.update(OLLAMA_HOST="127.0.0.1:11434", OLLAMA_MODELS=str(root / "models"), OLLAMA_NO_CLOUD="1")
+        env.update(OLLAMA_HOST="127.0.0.1:11434", OLLAMA_MODELS=str(root / "models"), OLLAMA_NO_CLOUD="1",
+                   OLLAMA_FLASH_ATTENTION="1", OLLAMA_KV_CACHE_TYPE="q8_0",
+                   OLLAMA_NUM_PARALLEL="1", OLLAMA_MAX_LOADED_MODELS="1")
         try:
             self.process = subprocess.Popen(
                 [str(executable), "serve"], cwd=str(executable.parent), env=env,

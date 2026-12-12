@@ -88,24 +88,73 @@ def extract_github_repositories(prompt: str) -> list[GitHubRepository]:
     return repositories
 
 
+def clone_candidates(prompt: str) -> list[Path]:
+    """Prefer a labeled original when a request also names a working copy."""
+    choices = {}
+    for line in prompt.splitlines():
+        matches = list(re.finditer(r"(?i)(?<!\w)[a-z]:[\\/]", line))
+        for index, match in enumerate(matches):
+            start = match.start()
+            end = matches[index+1].start() if index+1 < len(matches) else len(line)
+            before = line[:start].rstrip(" \t\"'«“`*")
+            raw = line[start:end]
+            quote = line[start-1] if start else ""
+            slot = re.search(r"(?i)[{<\[]\s*(?:nombre(?:[-_ ]+(?:del[-_ ]+)?repo(?:sitorio)?)?|"
+                             r"repo(?:sitory)?(?:[-_ ]+name)?|name)\s*[}>\]]", raw)
+            if slot and (not quote or quote not in raw[:slot.start()] or quote.isspace()):
+                raw = raw[:slot.start()]
+            elif quote and quote in "\"'«“`":
+                raw = raw.split({"«": "»", "“": "”"}.get(quote, quote), 1)[0]
+            else:
+                raw = re.split(
+                    r"(?i)[,;|!?\"`]|\s+(?:https?://|(?:y|luego|despu[eé]s|para|and|then|"
+                    r"estos|estas|(?:original|copia|modificad[oa]|destino|folder|carpeta)(?=\s*:))\b)",
+                    raw, maxsplit=1)[0]
+            raw = raw.rstrip(" \t.,:;!?)'»”]*")
+            path = Path(raw)
+            if (not path.is_absolute() or ".." in path.parts or ":" in raw[2:]
+                    or any(c in raw for c in '{}<>|"?*')):
+                raise GitHubCloneError("Ruta no válida. Escribe la carpeta absoluta entre comillas.")
+            rank = 0
+            if re.search(r"(?i)\b(?:original(?:\s+clonad[oa])?|clonad[oa]\s+original|"
+                         r"destino\s+(?:del?\s+)?clon(?:ado|aci[oó]n)?)\s*[:=→-]?\s*$", before):
+                rank = 3
+            elif re.search(r"(?i)\b(?:clona(?:r)?|clone|clonad[oa])\b[^:;]{0,60}[:=→-]?\s*$", before):
+                rank = 2
+            elif re.search(r"(?i)\b(?:en|hacia|into|to|destino|carpeta|folder)\s*[:=→-]?\s*$", before):
+                rank = 1
+            choices[path] = max(rank, choices.get(path, 0))
+    best = max(choices.values(), default=0)
+    return [p for p, rank in choices.items() if rank == best]
+
+
+def validate_clone_root(root: Path) -> Path:
+    if not root.is_absolute() or ".." in root.parts or not Path(root.anchor).is_dir():
+        raise GitHubCloneError(f"Unidad o ruta no disponible: {root}")
+    for path in (root, *root.parents):
+        if is_link(path) or (path.exists() and not path.is_dir()):
+            raise GitHubCloneError(f"La ruta contiene un enlace o un archivo: {path}")
+        if path.name.casefold() in {".git", "ollamaruntime", "models", ".venv"}:
+            raise GitHubCloneError(f"Carpeta protegida: {path}")
+    return root.resolve(strict=False)
+
+
 def extract_destination_folder(prompt: str) -> Path | None:
-    from FileOperations import parse_prompt_paths
+    if "qwenlocal://open" in prompt.casefold():
+        legacy = _command_parent(prompt)
+        if legacy:
+            return legacy
+    candidates = clone_candidates(prompt)
+    if len(candidates) == 1 and re.search(r"(?i)\bgit\s+clone\b", prompt):
+        repos = extract_github_repositories(prompt)
+        if len(repos) == 1 and candidates[0].name.casefold() == repos[0].name.casefold():
+            return candidates[0].parent
+    if len(candidates) > 1:
+        raise GitHubCloneError("Hay varios destinos. Indica la ruta con 'Original clonado:'.")
+    return candidates[0] if candidates else None
 
-    markers = list(re.finditer(r"(?i)\b(?:en|hacia|into|to|destino(?:\s+en)?)\s+", prompt))
-    for marker in reversed(markers):
-        tail = prompt[marker.end():].splitlines()[0]
-        try:
-            paths = parse_prompt_paths(tail)
-        except (OSError, ValueError):
-            continue
-        for raw in paths:
-            path = Path(raw).expanduser()
-            try:
-                if path.is_dir() and not any(is_link(p) for p in (path, *path.parents)):
-                    return path.resolve()
-            except OSError:
-                continue
 
+def _command_parent(prompt: str) -> Path | None:
     # Recover the destination from old linkified `git clone` output as data only.
     # The command itself is never executed or trusted.
     roots = set()
@@ -250,10 +299,16 @@ class GitHubCloneWorker(QThread):
             self.finished_cloning.emit([], ["Git for Windows was not found. Install it and try again."])
             return
         credential_helper = _safe_git_credential_helper(git)
-        if any(is_link(p) for p in (self.root, *self.root.parents)) or not self.root.is_dir():
-            self.finished_cloning.emit([], ["The destination folder is no longer available."])
+        try:
+            if self.cancelled.is_set():
+                self.finished_cloning.emit([], ["Cloning cancelled."])
+                return
+            self.root = validate_clone_root(self.root)
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.root = validate_clone_root(self.root)
+        except (GitHubCloneError, OSError) as exc:
+            self.finished_cloning.emit([], [f"Cannot prepare {self.root}: {exc}"])
             return
-        self.root = self.root.resolve()
 
         successes: list[str] = []
         errors: list[str] = []
