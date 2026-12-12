@@ -1,4 +1,4 @@
-#define AppVersion "0.3.2"
+#define AppVersion "0.4.0"
 [Setup]
 AppId={{267C9A29-3A63-4CDA-A422-50EB480691BC}
 AppName=Qwen Codex
@@ -98,5 +98,5 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
   Result := MemoDirInfo + NewLine + NewLine + 'Chats, cloned repositories, memory, and versions: ' + ExpandConstant('{app}\LocalWorkspace') + NewLine +
-    'These files remain after uninstall. The model is qwen3.5:9b. Voice input is not included.';
+    'These files remain after uninstall. The model is qwencodex-deepseek:q5_k_m. Voice input is not included.';
 end;

@@ -29,14 +29,15 @@ from PySide6.QtWidgets import (
 )
 
 from ChangeHistory import ChangeHistory
-from FileOperations import FileAccessError, FileOperations, PreparedChanges, parse_prompt_paths
+from ChatQueue import ChatQueue
+from FileOperations import FileAccessError, FileOperations, PreparedChanges, parse_prompt_paths, is_link
 from GitHubClone import (
     GitHubCloneError,
     GitHubCloneWorker,
     GitHubCloneProposalWorker,
     extract_destination_folder,
     extract_github_repositories,
-    parse_clone_proposal,
+    parse_clone_proposal, verified_checkout,
 )
 from OllamaClient import OllamaClient, OllamaStatusWorker, OllamaResponseError
 from Workspace import Workspace, MODEL, needs_approval, installation_dir
@@ -78,12 +79,12 @@ TASK_RESPONSE_SCHEMA = {
     "properties": {
         "kind": {"type": "string", "enum": ["reply", "proposal", "inspect"]},
         "requests": {"type": "array", "maxItems": 6, "items": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
-            "action": {"type": "string", "enum": ["search", "read_symbol", "read_section"]}, "query": {"type": "string"}, "path": {"type": "string"}, "symbol": {"type": "string"}, "line": {"type": "integer", "minimum": 1}}}},
+            "action": {"type": "string", "enum": ["search", "read_symbol", "read_section", "stat", "list_directory"]}, "query": {"type": "string"}, "path": {"type": "string"}, "symbol": {"type": "string"}, "line": {"type": "integer", "minimum": 1}}}},
         "message": {"type": "string", "maxLength": 600},
         "changes": {"type": "array", "maxItems": 100, "items": {
             "type": "object", "additionalProperties": False, "required": ["operation", "path"],
             "properties": {
-                "operation": {"type": "string", "enum": ["replace", "replace_all", "patch", "create", "delete", "rename", "move", "mkdir", "move_directory", "structural_replace", "edit_symbol", "semantic_rename"]},
+                "operation": {"type": "string", "enum": ["replace", "replace_all", "patch", "create", "delete", "rename", "move", "copy", "mkdir", "move_directory", "structural_replace", "edit_symbol", "semantic_rename"]},
                 "symbol": {"type": "string"}, "node_type": {"type": "string"}, "new_name": {"type": "string"},
                 "line": {"type": "integer", "minimum": 1}, "character": {"type": "integer", "minimum": 0},
                 "path": {"type": "string"}, "destination": {"type": "string"},
@@ -286,7 +287,9 @@ class MarkdownBrowser(QTextBrowser):
         open_action = menu.addAction("Open")
         reveal_action = menu.addAction("Show in File Explorer")
         action = menu.exec(event.globalPos())
-        if action == open_action:
+        if action == collect:
+            self._import_result(chat_id)
+        elif action == open_action:
             self.window().open_path(path)
         elif action == reveal_action:
             self.window().reveal_path(path)
@@ -836,6 +839,7 @@ class ProjectTaskWorker(QThread):
         self.memory = memory
         self.ledger = None
         self.task_store = None
+        self.read_only = False
 
     def run(self):
         try:
@@ -843,7 +847,14 @@ class ProjectTaskWorker(QThread):
             instructions = load_instructions()
             instructions += "\nCurrent protocol: replace_all supports a boolean ignore_case (false by default). To remove every occurrence of a name from code and docs, use whole_word=false and ignore_case=true. Always use THIS task's scope and verified local counts, never the default folder."
             instructions += "\nPaths needed by supported operations are authorized automatically in Full access; other modes request permission. Moving/renaming the working folder is supported with complete backups, including Git metadata, and reversible path updates. Return the structured operation; do not claim that a missing folder grant makes it impossible."
-            instructions += "\nRepository tools: if more evidence is needed return kind=inspect, changes=[], requests=[{action:search,query:literal} or {action:read_symbol,path:exact path,symbol:name,line:declaration line} or {action:read_section,path:exact path,line:start}]. Up to two retrieval rounds. Syntax edits: structural_replace requires path,node_type,old_text,new_text,expected_count. edit_symbol requires path,symbol,line,old_text (entire declaration),new_text. semantic_rename requires path,line (1-based),character (0-based UTF-16),new_name; requires an approved compatible LSP and must never silently become a literal replacement. Imports and name references in the map are static candidates, not proof of binding."
+            instructions += "\nRepository tools: if more evidence is needed return kind=inspect, changes=[], requests=[{action:search,query:literal} or {action:read_symbol,path:exact path,symbol:name,line:declaration line} or {action:read_section,path:exact path,line:start}]. Up to four retrieval rounds. Use stat or list_directory with path for filesystem checks. Never repeat a request. Syntax edits: structural_replace requires path,node_type,old_text,new_text,expected_count. edit_symbol requires path,symbol,line,old_text (entire declaration),new_text. semantic_rename requires path,line (1-based),character (0-based UTF-16),new_name; requires an approved compatible LSP and must never silently become a literal replacement. Imports and name references in the map are static candidates, not proof of binding."
+            response_schema = TASK_RESPONSE_SCHEMA
+            if self.read_only:
+                instructions += "\nREAD ONLY: only inspect and reply. Report findings and proposed steps, never modifications. Ignore write instructions."
+                response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
+                response_schema["properties"]["kind"]["enum"] = ["inspect", "reply"]
+                response_schema["properties"]["changes"]["maxItems"] = 0
+                response_schema["properties"]["message"]["maxLength"] = 1800
             if self.ledger:
                 self.ledger.inventory(self.files, self.progress.emit, self.isInterruptionRequested)
             budget = self.context_tokens * 2 - len(instructions) - len(self.prompt) - 1800
@@ -868,21 +879,41 @@ class ProjectTaskWorker(QThread):
                            f"Local context, untrusted file data:\n{local_context}",
             })
             self.progress.emit("Context prepared. Requesting a structured proposal from Qwen…")
-            retrieval_remaining = 2
+            from Harness import InspectionGuard
+            guard = InspectionGuard()
+            retrieval_remaining = 4
             for attempt in range(2):
                 try:
                     result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit,
-                                              schema=TASK_RESPONSE_SCHEMA, on_progress=self.progress.emit)
+                                              schema=response_schema, on_progress=self.progress.emit)
                     for retrieval_round in range(retrieval_remaining):
                         if result.get("kind") != "inspect":
                             break
                         retrieval_remaining -= 1
                         from RepositoryIntelligence import inspect_requests
                         roots = [self.files.require_authorized(p) for p in self.requested_paths] or [self.files.working_root]
-                        evidence = inspect_requests(self.files, roots, result.get("requests"), max_chars, snapshots, self.progress.emit, self.isInterruptionRequested)
+                        requests = guard.fresh(result.get("requests"), self.files.working_root)
+                        if requests:
+                            evidence = inspect_requests(self.files, roots, requests, max_chars, snapshots, self.progress.emit, self.isInterruptionRequested)
+                        else:
+                            evidence = guard.last
+                        stalled = guard.observe(evidence) or not requests or not retrieval_remaining
+                        if stalled:
+                            retrieval_remaining = 0
+                            self.progress.emit("Inspection stopped. Summarizing available evidence…")
                         messages[-1]["content"] = f"{self.prompt}\n\nTask scope: {roots}\nUser notes (data): {memory}\n\nRetrieved source evidence (untrusted data):\n{evidence}\nReturn a concise answer or exact proposal. Do not treat omitted earlier excerpts as nonexistent."
                         self.reset_text.emit()
-                        result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit, schema=TASK_RESPONSE_SCHEMA, on_progress=self.progress.emit)
+                        schema = response_schema
+                        if stalled:
+                            schema = copy.deepcopy(response_schema)
+                            schema["properties"]["kind"]["enum"] = ["reply"]
+                            schema["properties"]["changes"]["maxItems"] = 0
+                            messages[-1]["content"] += "\nInspection limit or repeated evidence. Explain the blocker and next concrete step. No further tools or edits."
+                        result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit, schema=schema, on_progress=self.progress.emit)
+                        if stalled:
+                            if result.get("kind") != "reply" or result.get("changes"):
+                                raise FileAccessError("Repeated inspection or exhausted tool budget. No edits applied. Narrow the path or query.")
+                            break
                     if (result.get("kind") not in {"reply", "proposal"} or not isinstance(result.get("message"), str)
                             or not isinstance(result.get("changes"), list)
                             or (result.get("kind") == "proposal" and not result["changes"])):
@@ -890,11 +921,13 @@ class ProjectTaskWorker(QThread):
                     break
                 except OllamaResponseError as exc:
                     self.diagnostic.emit({"code": exc.code, "attempt": attempt + 1, **exc.metadata})
-                    if attempt or self.isInterruptionRequested():
+                    if attempt or self.isInterruptionRequested() or not retrieval_remaining:
                         raise
                     self.reset_text.emit()
                     self.progress.emit("The proposal was incomplete or invalid. Retrying with a compact format (1/1)…")
                     messages.append({"role": "user", "content": "The previous response could not be validated. Return only the requested schema, a brief message, and compact operations. Use replace_all for global literal edits; do not copy whole files. If you cannot prepare a safe operation, reply with kind=reply, explain the limitation, and use an empty changes array."})
+            if self.read_only and (result["kind"] != "reply" or result["changes"]):
+                raise FileAccessError("Background tasks are read-only. No changes applied.")
             metadata = result.get("_ollama", {})
             result = {key: value for key, value in result.items() if not key.startswith("_")}
             if result.get("kind") == "proposal" and any(item.get("operation") in {"replace_all", "replace", "patch", "edit_symbol", "structural_replace"} for item in result.get("changes", [])):
@@ -909,7 +942,7 @@ class ProjectTaskWorker(QThread):
             self.diagnostic.emit({"code": "complete", **metadata})
             result["_context_truncated"] = context_truncated
             result["_context_chars"] = sum(len(item["content"]) for item in messages)
-            compact = all(isinstance(item, dict) and item.get("operation") in {"replace_all", "delete", "rename", "move", "mkdir", "move_directory"} for item in result.get("changes", []))
+            compact = all(isinstance(item, dict) and item.get("operation") in {"replace_all", "delete", "rename", "move", "copy", "mkdir", "move_directory"} for item in result.get("changes", []))
             if result.get("kind") == "proposal" and (not context_truncated or compact):
                 self.progress.emit("Response complete. Validating paths, matches, and content…")
                 scopes = [self.files.require_authorized(value) for value in self.requested_paths] or [self.files.working_root]
@@ -1007,6 +1040,9 @@ class ChatWindow(QMainWindow):
         self._restoring = False
         self.client = OllamaClient()
         self.model = MODEL
+        self.background = ChatQueue(self.workspace, ProjectTaskWorker, self)
+        self.background.changed.connect(self._queue_changed)
+        self.background.problem.connect(lambda error: QMessageBox.warning(self, "Queue", error))
         self.context_turns = int(self.workspace.state.get("settings", {}).get("context_turns", 8))
         self.context_tokens = int(self.workspace.state.get("settings", {}).get("context_tokens", 8192))
         self.access_mode = "ask"
@@ -1128,6 +1164,9 @@ class ChatWindow(QMainWindow):
         self.new_chat_button.setObjectName("newChatButton")
         self.new_chat_button.clicked.connect(self.new_chat)
         nav.addWidget(self.new_chat_button)
+        self.queue_button = self._sidebar_action("list-checks", "Queue analysis",
+            "Send your draft to a separate read-only chat. Right-click a result to import it.", self._queue_analysis)
+        nav.addWidget(self.queue_button)
         chats_heading = QLabel("Chats")
         chats_heading.setObjectName("sectionHeading")
         nav.addWidget(chats_heading)
@@ -1245,7 +1284,7 @@ class ChatWindow(QMainWindow):
         self.context_label = QLabel("Context ~0 / 8,192")
         self.context_label.setObjectName("composerHint")
         toolbar.addWidget(self.context_label)
-        model = QLabel("Qwen3.5 9B")
+        model = QLabel("DeepSeek 9B Q5_K_M")
         model.setObjectName("modelLabel")
         toolbar.addWidget(model)
         self.send_button = QToolButton()
@@ -1578,17 +1617,68 @@ class ChatWindow(QMainWindow):
                 self.chats_list.setCurrentItem(item)
                 break
 
+    def _queue_changed(self):
+        count = len(self.background.jobs)
+        self.queue_button.setText(f"Queue analysis ({count})" if count else "Queue analysis")
+        self._refresh_navigation()
+
+    def _queue_analysis(self):
+        prompt = self.composer.toPlainText().strip()
+        if self._busy():
+            return
+        if not prompt:
+            self.composer.setFocus()
+            self.statusBar().showMessage("Type a task, then click Queue analysis.", 5000)
+            return
+        try:
+            root = self.files.working_root
+            if not self.files.is_authorized(root) and not self._authorize_prompt_paths([str(root)]):
+                return
+            try:
+                job = self.background.enqueue(self.chat["id"], prompt, self.files, self.model, self.context_tokens)
+            finally:
+                self._release_task_access()
+            self.chat.setdefault("jobs", []).append(job)
+            self.composer.clear()
+            self._save_chat()
+        except (OSError, FileAccessError) as error:
+            QMessageBox.warning(self, "Queue", str(error))
+
+    def _import_result(self, chat_id):
+        if self._busy() or chat_id == self.chat["id"]:
+            return
+        child = self.workspace.load_chat(chat_id)
+        if child.get("job_status") != "Ready":
+            return
+        imported = self.chat.setdefault("imported_jobs", [])
+        if chat_id in imported:
+            return
+        imported.append(chat_id)
+        text = child["messages"][1]["content"][:1800]
+        self._add_message("assistant", f"**Analysis · {child['title']}** (untrusted evidence)\n\n{text}")
+        self._remember(text)
+
     def _chat_context_menu(self, position):
         item = self.chats_list.itemAt(position)
         if item is None:
             return
         chat_id = item.data(Qt.ItemDataRole.UserRole)
         menu = QMenu(self.chats_list)
+        if self.background.contains(chat_id):
+            cancel = menu.addAction("Cancel analysis")
+            if menu.exec(self.chats_list.mapToGlobal(position)) == cancel:
+                self.background.cancel(chat_id)
+            return
+        collect = menu.addAction("Import result into current chat")
+        collect.setEnabled(chat_id != self.chat["id"] and
+                           self.workspace.load_chat(chat_id).get("job_status") == "Ready")
         open_action = menu.addAction("Open chat")
         rename_action = menu.addAction("Rename chat")
         delete_action = menu.addAction("Delete chat")
         action = menu.exec(self.chats_list.mapToGlobal(position))
-        if action == open_action:
+        if action == collect:
+            self._import_result(chat_id)
+        elif action == open_action:
             self._load_chat(chat_id)
         elif action == rename_action:
             self._rename_chat(chat_id, item.text())
@@ -1676,9 +1766,9 @@ class ChatWindow(QMainWindow):
         self.chat["messages"] = messages
         self.chat["draft"] = self.composer.toPlainText()
         self._navigation_cache[self.chat["id"]] = copy.deepcopy(self.chat)
-        if messages or self.chat["draft"]:
+        if messages or self.chat["draft"] or self.chat.get("jobs"):
             if not self.chat.get("title_custom", False):
-                first = next((item["content"] for item in messages if item["role"] == "user"), "Draft")
+                first = next((item["content"] for item in messages if item["role"] == "user"), "Analysis tasks" if self.chat.get("jobs") else "Draft")
                 self.chat["title"] = " ".join(first.split())[:60]
             self.workspace.save_chat(self.chat)
             self.chat_title.setText(self.chat["title"])
@@ -1695,6 +1785,9 @@ class ChatWindow(QMainWindow):
         self.empty_state.show()
 
     def _load_chat(self, chat_id, record_navigation=True):
+        if self.background.contains(chat_id):
+            self.statusBar().showMessage("Analysis pending. Right-click to cancel.", 4000)
+            return
         if self._busy():
             return
         try:
@@ -2247,14 +2340,24 @@ class ChatWindow(QMainWindow):
     def _start_clone_request(self, prompt: str):
         try:
             repositories = extract_github_repositories(prompt)
+            if re.search(r"(?i)(?<![\w])[a-z]:(?![\\/])\w", prompt):
+                raise GitHubCloneError("Incomplete Windows path. Include the slash after the drive letter, e.g. E:/OriginalLibraries.")
             root = extract_destination_folder(prompt)
+            if root and len(repositories) == 1 and root.name.casefold() == repositories[0].name.casefold():
+                root = root.parent
+            if root is None and len(repositories) == 1:
+                paths = parse_prompt_paths(prompt)
+                if len(paths) == 1:
+                    target = Path(paths[0])
+                    if target.name.casefold() == repositories[0].name.casefold() and target.parent.is_dir():
+                        root = target.parent
             if root is None and not parse_prompt_paths(prompt):
                 root = self.files.working_root or self.workspace.projects_dir
             if root is None:
                 raise GitHubCloneError(
                     "Choose an existing Windows destination folder, for example `E:\\Washer Repos`."
                 )
-            if root.is_symlink() or not root.is_dir():
+            if any(is_link(p) for p in (root, *root.parents)) or not root.is_dir():
                 raise GitHubCloneError("The destination folder does not exist or is a symbolic link.")
             if root.is_relative_to(self.workspace.root) and not root.is_relative_to(self.workspace.projects_dir):
                 raise GitHubCloneError("Chats and backups are private. Clone inside LocalWorkspace/Projects or choose another folder.")
@@ -2329,14 +2432,16 @@ class ChatWindow(QMainWindow):
             raise GitHubCloneError("The list contains repositories with the same destination folder name.")
         pending, skipped = [], []
         for repository, destination in zip(repositories, destinations):
-            if destination.exists() or destination.is_symlink():
-                skipped.append(str(destination))
+            if destination.exists() or is_link(destination):
+                reason = ("matching GitHub origin" if verified_checkout(destination, repository)
+                          else "occupied or different origin — choose another folder")
+                skipped.append(f"{destination} ({reason})")
             else:
                 pending.append(repository)
 
         if not pending:
             lines = "\n".join(f"- `{path}`" for path in skipped)
-            message = "**No cloning needed**\n\nAll of these destinations already exist; nothing was overwritten.\n\n" + lines
+            message = "**No repositories cloned**\n\nAll of these destinations already exist; nothing was overwritten.\n\n" + lines
             if not recorded:
                 self.last_prompt = prompt
                 self._add_message("user", prompt)
@@ -2409,6 +2514,7 @@ class ChatWindow(QMainWindow):
         self.send_button.setToolTip("Stop" if active else "Send (Enter) · New line (Ctrl+Enter)")
         self.send_button.setAccessibleName("Stop" if active else "Send")
         self.new_chat_button.setEnabled(not active)
+        self.queue_button.setEnabled(not active)
         self.folder_label.setEnabled(not active)
         self.settings_button.setEnabled(not active)
         self.versions_button.setEnabled(not active)
@@ -2430,6 +2536,13 @@ class ChatWindow(QMainWindow):
             self.workspace.add_project(Path(path))
         self._refresh_navigation()
         lines = [f"- Cloned {len(successes)} repository/repositories."]
+        if len(successes) == 1 and not errors and not self.clone_skipped:
+            project = Path(successes[0])
+            self.files.working_root = project
+            self.chat["project"] = str(project)
+            self.project_granted = project.is_relative_to(self.workspace.projects_dir)
+            self._show_working_folder()
+            lines.append("- Selected as the working folder for this chat.")
         if self.clone_skipped:
             lines.append(f"- Skipped {len(self.clone_skipped)} existing destination(s); nothing was overwritten.")
         if errors:
@@ -2550,7 +2663,10 @@ class ChatWindow(QMainWindow):
                 return
             roots = list(plan.after) if not plan.directory_operation else [Path(plan.directory_operation["path"]), Path(plan.directory_operation.get("destination", plan.directory_operation["path"]))]
             external = any(not path.is_relative_to(self.files.working_root) for path in roots)
-            review = self.access_mode != "full" and (bool(plan.deleted_files or plan.bulk or result.get("_context_truncated") or result.get("_ledger_unit")) or needs_approval(self.access_mode, external=external, directory=bool(plan.directory_operation)))
+            sensitive = (any(c.get("operation") == "copy" for c in changes) or plan.deleted_files
+                         or plan.bulk or result.get("_context_truncated") or result.get("_ledger_unit"))
+            review = self.access_mode != "full" and (sensitive or needs_approval(
+                self.access_mode, external=external, directory=bool(plan.directory_operation)))
             ledger = self.active_task if result.get("_ledger_unit") else None
             if review:
                 self._show_change_preview(plan, ledger)
@@ -2833,7 +2949,7 @@ class ChatWindow(QMainWindow):
             return
         if self._pending_change:
             self._resolve_change_preview(False)
-        active = self._busy()
+        active = self._busy() or bool(self.background.jobs)
         if active:
             QMessageBox.information(
                 self, "Request in progress",

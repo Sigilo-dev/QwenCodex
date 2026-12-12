@@ -1,18 +1,27 @@
 # Qwen Codex
 
-A small, local Windows desktop app for working with project files through Qwen3.5 9B and Ollama. Built with Python 3.11+ and PySide6. No voice input, accounts, cloud inference, web UI, model-generated terminal commands, or agent framework.
+Windows desktop coding assistant with PySide6, Python 3.11+ and local Ollama inference. The default model is [DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic](https://huggingface.co/mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF), quantization Q5_K_M. The Ollama name is `qwencodex-deepseek:q5_k_m`.
 
-## Install
+## Install from source
 
-Run `QwenCodex-Setup-0.3.2.exe`. The installer lets you choose the installation folder and suggests `E:\QwenLocal` when drive E: is available. Python and PySide6 are bundled.
-
-The optional second installer page can copy an existing local `OllamaRuntime` and `models` folder (about 9 GB on this machine). Nothing is downloaded during installation. Alternatively, install Ollama for Windows from [ollama.com/download/windows](https://ollama.com/download/windows), then run once:
+Install Git for Windows, Python and [Ollama for Windows](https://ollama.com/download/windows). Start Ollama on 127.0.0.1:11434 and run these commands from the checkout.
 
 ```powershell
-ollama pull qwen3.5:9b
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r Requirements.txt
+.\Install-Model.ps1
+.\Run_Qwen_Local.bat
 ```
 
-Launch **Qwen Codex** from its shortcut. It connects to Ollama only at `127.0.0.1:11434`. Git for Windows is needed only for the optional GitHub clone feature.
+The one-time installer resumes the 6,642,546,528-byte GGUF download in `downloads/`, verifies its SHA-256 and imports it into the running Ollama server. Allow space for the download and the imported weights. For a bundled engine, run its server with `OLLAMA_MODELS` set to the checkout's `models` directory and use `.\Install-Model.ps1 -Ollama .\OllamaRuntime\ollama.exe`. Only one server can own port 11434. The app uses the server already listening there.
+
+## Independent chats and tool limits
+
+1. Choose a project and type an analysis request. Click **Queue analysis** instead of Enter. Continue working or queue another review. Each task uses its own client, authorized project and message history. Project notes and previous chats are excluded.
+2. One background task runs at a time, in submission order, with up to 12 pending and running tasks combined. Right-click a pending chat to cancel. Keep the app open until the queue finishes. An interrupted process does not resume jobs automatically.
+3. In the main chat, right-click a **[Ready]** chat and select **Import result into current chat**. This adds its bounded report once. Send the follow-up edit in the foreground. Background jobs can inspect code and suggest changes but cannot apply edits or clone.
+
+This native implementation draws on [Hermes Agent](https://hermes-agent.nousresearch.com/) for isolated conversations. The local controller handles tool calls without a shell. It recognizes repeated requests across reordered batches, compares evidence and allows up to four rounds. On repetition it limits the next response to a summary. Invalid operations fail closed. See [SECURITY.md](SECURITY.md) for the Aider and OpenHands design references.
 
 ## Private local data
 
@@ -51,14 +60,14 @@ Disposable repository indexes are stored separately in `%LOCALAPPDATA%\QwenCodex
 | Mode | Behavior |
 |---|---|
 | Ask for approval | Preview and confirm each file diff and clone. Default for a fresh install. |
-| Approve for me | Apply safe file edits with backups; ask before folder moves, clones, or external paths. |
+| Approve for me | Apply safe file edits with backups; ask before copies, folder moves, clones, or external paths. |
 | Full access | Automatically authorize task paths and supported operations, including working-folder moves, with backups and path checks. |
 
 The chosen mode is stored locally. Path grants are scoped to the task; temporary access is revoked when it ends. No mode gives Qwen a terminal or lets it modify chats, backups, Git metadata, models, or the application runtime.
 
 ## File changes, preview, and recovery
 
-Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Symlinks/junctions, binaries, dependencies, and protected paths are excluded.
+Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Text edits exclude binaries. To copy bytes or a directory tree, ask for one source and an exact new destination with an existing parent, e.g. `Copy src to src-backup`. The copy preserves empty folders. Trees containing symlinks, junctions, .git, node_modules, .venv or protected storage are rejected. Undo checks for changes before removing the copy.
 
 Python calculates the diffs and validates every path, expected match count, and file hash. The preview is displayed in the chat with added/removed lines; apply or cancel from the same response card. Before writes, the app records before/after versions and a journal, writes through temporary files, and attempts rollback if a batch fails. It refuses to overwrite a file that changed after preview. **Versions** lets you inspect retained diffs, undo the last operation, and recover an interrupted write. Undo rechecks the current file to avoid overwriting unrelated edits.
 
@@ -66,7 +75,7 @@ Large rename/search tasks can use **Plan by blocks**. Python inventories matches
 
 ## GitHub cloning
 
-The app accepts up to 20 canonical HTTPS GitHub repository URLs per task. Cloning uses a fixed `git clone` invocation with isolated Git configuration, hooks and external filters disabled, and local protocols blocked. Git Credential Manager already installed alongside the selected Git may be used. Existing destinations are skipped; clones stage in a temporary folder and are moved into place only when complete. Chat data and backups stay private in `LocalWorkspace`.
+The app accepts up to 20 canonical HTTPS GitHub repository URLs per task. Cloning uses a fixed `git clone` invocation with isolated Git configuration, hooks and external filters disabled, and local protocols blocked. Git Credential Manager already installed alongside the selected Git may be used. Use an existing parent directory, e.g. `Clona https://github.com/Sigilo-dev/QwenCodex en "E:\My Projects"`. A single successful clone becomes the working folder. The worker checks fatal output even with exit code zero, verifies HEAD and the origin URL, and attempts each destination once. Existing destinations are skipped. Clones stage in a temporary folder and are moved into place only when complete. Chat data and backups stay private in `LocalWorkspace`.
 
 ## Development
 
@@ -78,6 +87,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.3.2.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.0.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

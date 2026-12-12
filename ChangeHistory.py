@@ -51,7 +51,7 @@ class ChangeHistory:
     def stage_directory(self, label, operation):
         entry, folder = self._new_entry(label)
         entry["directory"] = operation
-        if operation["operation"] != "mkdir":
+        if operation["operation"] == "move_directory":
             snapshot = folder / "before-tree"
             def durable_copy(source, destination):
                 with open(source, "rb") as src, open(destination, "wb") as dst:
@@ -209,7 +209,10 @@ class ChangeHistory:
                         files.undo_directory(operation)
                 else:
                     destination = files.require_authorized(operation["destination"])
-                    if destination.exists() and not source.exists():
+                    if operation["operation"] == "copy_directory":
+                        if destination.exists():
+                            files.undo_directory(operation)
+                    elif destination.exists() and not source.exists():
                         files.undo_directory(operation)
                     elif not source.is_dir() or destination.exists() or tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]:
                         raise RuntimeError("The folder changed during interruption; review the backup manually.")

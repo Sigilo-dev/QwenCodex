@@ -499,6 +499,9 @@ def inspect_requests(files, roots, requests, budget, snapshots, progress, cancel
             hits = CodeSearch(files).search([query], roots, limit=30, cancelled=cancelled)
             text = json.dumps(hits, ensure_ascii=False)
             progress(f"Searching repository... {len(hits)} sampled matches found.")
+        elif action in {"stat", "list_directory"}:
+            from Harness import describe_path
+            text = json.dumps(describe_path(files, roots, request.get("path"), action == "list_directory"), ensure_ascii=False)
         elif action in {"read_symbol", "read_section"}:
             path = files.require_authorized(request.get("path", ""))
             files.require_task_scope(path, files.task_scopes or roots)

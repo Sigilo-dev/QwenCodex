@@ -3,6 +3,7 @@ from urllib.parse import quote
 
 import pytest
 
+
 import GitHubClone
 from GitHubClone import (
     GitHubCloneError,
@@ -13,6 +14,13 @@ from GitHubClone import (
     parse_clone_proposal,
     validate_github_url,
 )
+
+
+def make_checkout(command):
+    meta = Path(command[-1]) / ".git"
+    meta.mkdir(parents=True)
+    (meta / "HEAD").write_text("ref: refs/heads/main")
+    (meta / "config").write_text('[remote "origin"]\nurl = ' + command[-2])
 
 
 def test_normalizes_github_https_url():
@@ -149,7 +157,7 @@ def test_clone_worker_runs_only_fixed_github_clone_and_commits_to_new_folder(tmp
     def fake_popen(command, **kwargs):
         calls.append((command, kwargs))
         assert Path(kwargs["env"]["GIT_CONFIG_GLOBAL"]).is_file()
-        Path(command[-1]).mkdir()
+        make_checkout(command)
         return FakeProcess()
 
     monkeypatch.setattr(GitHubClone.subprocess, "Popen", fake_popen)
@@ -197,7 +205,7 @@ def test_clone_worker_reports_partial_success_and_continues_after_failure(tmp_pa
 
     def fake_popen(command, **kwargs):
         if not command[-2].endswith("bad.git"):
-            Path(command[-1]).mkdir()
+            make_checkout(command)
         return FakeProcess(command)
 
     monkeypatch.setattr(GitHubClone.subprocess, "Popen", fake_popen)

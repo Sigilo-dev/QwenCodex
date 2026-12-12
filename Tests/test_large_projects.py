@@ -285,6 +285,9 @@ def test_full_mode_clones_in_its_selected_scope_without_repeated_approval(tmp_pa
     window._confirm_clone_request("Clona https://github.com/example/repo", store.projects_dir,
                                   [GitHubRepository("https://github.com/example/repo.git", "repo")], False)
     assert (store.projects_dir / "repo").is_dir() and not window._busy()
+    assert window.files.working_root == store.projects_dir / "repo"
+    window._start_clone_request(f'Clona https://github.com/example/repo en "{window.files.working_root}"')
+    assert not (window.files.working_root / "repo").exists()
     window.close()
     app.processEvents()
 

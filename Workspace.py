@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-MODEL = "qwen3.5:9b"
+MODEL = "qwencodex-deepseek:q5_k_m"
 
 
 def installation_dir() -> Path:
@@ -116,14 +116,15 @@ class Workspace:
             self.save()
         return chat
 
-    def save_chat(self, chat: dict):
+    def save_chat(self, chat: dict, *, activate=True):
         chat_id = chat.get("id", "")
         if not isinstance(chat_id, str) or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):
             raise ValueError("Invalid chat identifier.")
         chat["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_json(self.chats_dir / f"{chat['id']}.json", chat)
-        self.state["last_chat"] = chat["id"]
-        self.save()
+        if activate:
+            self.state["last_chat"] = chat["id"]
+            self.save()
 
     def load_chat(self, chat_id: str) -> dict:
         if not chat_id or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):

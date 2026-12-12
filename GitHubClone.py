@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import configparser
 import os
+
+from FileOperations import is_link
 import re
 import shutil
 import subprocess
@@ -98,7 +101,7 @@ def extract_destination_folder(prompt: str) -> Path | None:
         for raw in paths:
             path = Path(raw).expanduser()
             try:
-                if path.is_dir() and not path.is_symlink():
+                if path.is_dir() and not any(is_link(p) for p in (path, *path.parents)):
                     return path.resolve()
             except OSError:
                 continue
@@ -135,7 +138,7 @@ def extract_destination_folder(prompt: str) -> Path | None:
             path = Path(raw.strip().strip("[]()\"'"))
             try:
                 root = path.parent
-                if root.is_dir() and not root.is_symlink():
+                if root.is_dir() and not any(is_link(p) for p in (root, *root.parents)):
                     roots.add(root.resolve())
             except OSError:
                 continue
@@ -207,6 +210,22 @@ class GitHubCloneProposalWorker(QThread):
             self.failed.emit(str(exc))
 
 
+def verified_checkout(path: Path, repo: GitHubRepository) -> bool:
+    """Check local metadata without executing Git in an existing, untrusted folder."""
+    meta = path / ".git"
+    try:
+        if any(is_link(p) for p in (path, meta, meta / "config", meta / "HEAD")):
+            return False
+        if not (meta / "HEAD").is_file() or (meta / "config").stat().st_size > 262144:
+            return False
+        config = configparser.RawConfigParser(strict=False, allow_no_value=True)
+        config.read(meta / "config", encoding="utf-8")
+        origin = config.get('remote "origin"', "url")
+        return validate_github_url(origin).url.casefold() == repo.url.casefold()
+    except (OSError, UnicodeError, configparser.Error, GitHubCloneError, AttributeError):
+        return False
+
+
 class GitHubCloneWorker(QThread):
     progress = Signal(str)
     finished_cloning = Signal(list, list)
@@ -231,7 +250,7 @@ class GitHubCloneWorker(QThread):
             self.finished_cloning.emit([], ["Git for Windows was not found. Install it and try again."])
             return
         credential_helper = _safe_git_credential_helper(git)
-        if self.root.is_symlink() or not self.root.is_dir():
+        if any(is_link(p) for p in (self.root, *self.root.parents)) or not self.root.is_dir():
             self.finished_cloning.emit([], ["The destination folder is no longer available."])
             return
         self.root = self.root.resolve()
@@ -256,14 +275,19 @@ class GitHubCloneWorker(QThread):
                         or re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_\d+", name, flags=re.I)
                         or name.upper() == "GIT_CONFIG_PARAMETERS"):
                     env.pop(name, None)
+            attempted = set()
             for index, repository in enumerate(self.repositories, start=1):
                 if self.cancelled.is_set():
                     errors.append("Cloning stopped. Repositories already completed were kept.")
                     break
                 self.progress.emit(f"Clonando {index}/{len(self.repositories)} · {repository.name}…")
                 destination = self.root / repository.name
-                if destination.exists() or destination.is_symlink():
-                    errors.append(f"{repository.name}: already exists and was not overwritten.")
+                if destination in attempted:
+                    errors.append(f"{repository.name}: duplicate destination. No retry.")
+                    continue
+                attempted.add(destination)
+                if destination.exists() or is_link(destination):
+                    errors.append(f"{destination}: already exists and was not overwritten.")
                     continue
                 staged = staging_root / repository.name
                 command = [
@@ -294,11 +318,14 @@ class GitHubCloneWorker(QThread):
                         shell=False,
                     )
                     self.process = process
+                    fatal = ""
                     tail: list[str] = []
                     if process.stdout:
                         for line in process.stdout:
                             line = line.strip()
                             if line:
+                                if line.casefold().startswith(("fatal:", "error:", "clone failed")):
+                                    fatal = line[:500]
                                 tail.append(line)
                                 tail = tail[-8:]
                                 if any(word in line.lower() for word in ("receiving objects", "resolving deltas", "error:")):
@@ -315,8 +342,9 @@ class GitHubCloneWorker(QThread):
                     errors.append(f"{repository.name}: clone failed: {exc}")
                     shutil.rmtree(staged, ignore_errors=True)
                     continue
-                if code != 0:
-                    detail = " ".join(tail)[-500:]
+                if code != 0 or fatal or self.cancelled.is_set() or not verified_checkout(staged, repository):
+                    detail = fatal or ("Cancelled" if self.cancelled.is_set() else
+                                       " ".join(tail)[-500:] if code else "Missing checkout or incorrect origin.")
                     errors.append(f"{repository.name}: Git exited with code {code}. {detail}".strip())
                     shutil.rmtree(staged, ignore_errors=True)
                     continue
