@@ -88,33 +88,90 @@ def extract_github_repositories(prompt: str) -> list[GitHubRepository]:
     return repositories
 
 
+# Boundaries for free-form Windows paths. Never pass the surrounding prose to Git.
+_DRIVE = re.compile(r"(?i)(?<!\w)[a-z]:[\\/]")
+_QUOTES = {'"': '"', "'": "'", "«": "»", "“": "”", "‘": "’", "`": "`"}
+_SLOT = re.compile(
+    r"(?i)[{<\[]+\s*(?:nombre(?:[-_ ]+(?:del?[-_ ]+)?repo(?:sitorio)?)?|"
+    r"repo(?:sitory|sitorio)?(?:[-_ ]+name)?|name)\s*[}>\]]+"
+)
+_ACTION = re.compile(
+    r"(?i)\b(?:cambi\w*|modific(?:a\w*|ue\w*)|edit\w*|reemplaz\w*|sustitu\w*|"
+    r"renombr\w*|crea\w*|agreg\w*|añad\w*|elimin\w*|borr\w*|quit\w*|"
+    r"mueve\w*|mover|copia\w*|corrig\w*|arregl\w*|actualiz\w*|adapt\w*|"
+    r"implement\w*|refactor\w*|revis\w*|analiz\w*|explic\w*|busca\w*|"
+    r"traduc\w*|genera\w*|personaliz\w*|haz\w*|hagas|pon\w*|convierte\w*|"
+    r"escrib\w*|ajusta\w*|configur\w*|inclu\w*|instal\w*|"
+    r"change|modify|replace|rename|create|add|delete|remove|update|fix|write|"
+    r"move|copy|review|analy[sz]e|explain|find|make|rewrite|implement)\b"
+)
+_END_PATH = re.compile(
+    r"(?i)[,;|!?\"`<>→]|\.(?=\s|$)|:\s*|\s+(?:https?://|[-=]>|"
+    r"(?:y|luego|despu[eé]s|para|and|then|estos|estas|donde|cuando|una vez|"
+    r"por favor|con el nombre|(?:el|este|los|estos)\s+repo(?:sitorio)?s?|"
+    r"(?:original|copia|modificad[oa]|destino|folder|carpeta)(?=\s*:))\b)"
+)
+
+
+def _path_text(raw, quote):
+    if quote in _QUOTES:
+        raw = raw.split(_QUOTES[quote], 1)[0]
+    slot = _SLOT.search(raw)
+    if slot:
+        raw = raw[:slot.start()]
+    if quote not in _QUOTES:
+        # Skip the colon of the drive letter. Keep spaces inside directory names.
+        tail = _END_PATH.split(raw[3:], maxsplit=1)[0]
+        raw = raw[:3] + tail
+        for action in _ACTION.finditer(raw):
+            if raw[action.start()-1].isspace() and raw[action.end():].strip():
+                raw = raw[:action.start()]
+                break
+        raw = raw.rstrip(" \t.,:;!'»”]*")
+        while raw.endswith(")") and raw.count(")") > raw.count("("):
+            raw = raw[:-1]
+    return raw.strip()
+
+
+def clone_followup(prompt: str) -> str:
+    """Mask paths without shifting offsets, then separate the pending task from setup."""
+    text = re.sub(r"(?i)https?://\S+", lambda m: " " * len(m.group()), prompt)
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        for m in reversed(list(_DRIVE.finditer(line))):
+            raw = _path_text(line[m.start():], line[m.start()-1] if m.start() else "")
+            line = line[:m.start()] + " " * len(raw) + line[m.start()+len(raw):]
+        match = _ACTION.search(line) or re.search(
+            r"(?i)\b(?:y luego|despu[eé]s|a continuaci[oó]n|and then|then|"
+            r"tareas?|instrucciones?|quiero que quede|que se llame|y que|necesito que)\b", line)
+        if match:
+            before = line[:match.start()]
+            if re.search(r"(?i)\b(?:clon\w*|clóna\w*)\b", before):
+                boundary = re.search(
+                    r"(?i)[,;]|\.\s+|\b(?:y|luego|despu[eé]s|para|and|then)\s+", before)
+                if not re.search(r"(?i)\b(?:no|sin|never|not|without)\b", before):
+                    offset += boundary.end() if boundary else match.start()
+            return prompt[offset:].strip()
+        offset += len(line)
+    return ""
+
+
 def clone_candidates(prompt: str) -> list[Path]:
     """Prefer a labeled original when a request also names a working copy."""
     choices = {}
     for line in prompt.splitlines():
-        matches = list(re.finditer(r"(?i)(?<!\w)[a-z]:[\\/]", line))
+        matches = list(_DRIVE.finditer(line))
         for index, match in enumerate(matches):
             start = match.start()
             end = matches[index+1].start() if index+1 < len(matches) else len(line)
             before = line[:start].rstrip(" \t\"'«“`*")
             raw = line[start:end]
             quote = line[start-1] if start else ""
-            slot = re.search(r"(?i)[{<\[]\s*(?:nombre(?:[-_ ]+(?:del[-_ ]+)?repo(?:sitorio)?)?|"
-                             r"repo(?:sitory)?(?:[-_ ]+name)?|name)\s*[}>\]]", raw)
-            if slot and (not quote or quote not in raw[:slot.start()] or quote.isspace()):
-                raw = raw[:slot.start()]
-            elif quote and quote in "\"'«“`":
-                raw = raw.split({"«": "»", "“": "”"}.get(quote, quote), 1)[0]
-            else:
-                raw = re.split(
-                    r"(?i)[,;|!?\"`]|\s+(?:https?://|(?:y|luego|despu[eé]s|para|and|then|"
-                    r"estos|estas|(?:original|copia|modificad[oa]|destino|folder|carpeta)(?=\s*:))\b)",
-                    raw, maxsplit=1)[0]
-            raw = raw.rstrip(" \t.,:;!?)'»”]*")
+            raw = _path_text(raw, quote)
             path = Path(raw)
             if (not path.is_absolute() or ".." in path.parts or ":" in raw[2:]
                     or any(c in raw for c in '{}<>|"?*')):
-                raise GitHubCloneError("Ruta no válida. Escribe la carpeta absoluta entre comillas.")
+                raise GitHubCloneError("No se pudo determinar la carpeta de destino.")
             rank = 0
             if re.search(r"(?i)\b(?:original(?:\s+clonad[oa])?|clonad[oa]\s+original|"
                          r"destino\s+(?:del?\s+)?clon(?:ado|aci[oó]n)?)\s*[:=→-]?\s*$", before):

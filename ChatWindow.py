@@ -35,7 +35,7 @@ from GitHubClone import (
     GitHubCloneError,
     GitHubCloneWorker,
     GitHubCloneProposalWorker,
-    extract_destination_folder, clone_candidates, validate_clone_root,
+    extract_destination_folder, clone_candidates, validate_clone_root, clone_followup,
     extract_github_repositories,
     parse_clone_proposal, verified_checkout,
 )
@@ -100,6 +100,45 @@ TASK_RESPONSE_SCHEMA = {
         }},
     },
 }
+
+
+def checkout_schema(prompt):
+    """Constrain each operation independently so a patch cannot omit its new text."""
+    schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
+    changes = schema["properties"]["changes"]
+    fields = changes["items"]["properties"]
+    variants = []
+    for names, required, optional in [
+        (["replace", "replace_all"], ["old_text", "new_text"], ["expected_count", "whole_word", "ignore_case"]),
+        (["patch"], ["edits"], []),
+        (["create"], ["new_text"], []),
+        (["rename", "move", "copy", "move_directory"], ["destination"], []),
+        (["delete", "mkdir"], [], []),
+        (["structural_replace"], ["old_text", "new_text", "node_type"], ["expected_count"]),
+        (["edit_symbol"], ["symbol", "line", "old_text", "new_text"], []),
+        (["semantic_rename"], ["line", "character", "new_name"], []),
+    ]:
+        keys = ["operation", "path", *required]
+        props = {k: fields[k] for k in keys + optional}
+        props["operation"] = {"type": "string", "enum": names}
+        variants.append({"type": "object", "additionalProperties": False,
+                         "required": keys, "properties": props})
+    intents = [
+        (r"cambi\w*|edit\w*|modific\w*|corrig\w*|arregl\w*|actualiz\w*|change|update|fix|modify|rewrite", 1),
+        (r"crea\w*|create|genera\w*|generate", 2),
+        (r"renombr\w*|mueve\w*|mover|copia\w*|rename|move|copy", 3),
+        (r"reemplaz\w*|sustitu\w*|replace", 0),
+    ]
+    requested = {index for pattern, index in intents if re.search(r"(?i)\b(?:" + pattern + r")\b", prompt)}
+    can_delete = bool(re.search(r"(?i)\b(?:elimina\w*|borra\w*|delete|remove)\b", prompt))
+    if not can_delete:
+        variants[4]["properties"]["operation"]["enum"] = ["mkdir"]
+    if (len(requested) == 1 and not can_delete
+            and not re.search(r"(?i)sem[aá]ntic|symbol|s[ií]mbolo|carpeta|folder|director[yio]|funci[oó]n|function|variable|class|clase", prompt)):
+        changes["items"] = variants[requested.pop()]
+    else:
+        changes["items"] = {"anyOf": variants}
+    return schema
 
 
 _ICON_CACHE: dict[tuple[str, str], QIcon] = {}
@@ -841,6 +880,7 @@ class ProjectTaskWorker(QThread):
         self.ledger = None
         self.task_store = None
         self.read_only = False
+        self.after_clone = False
 
     def run(self):
         try:
@@ -849,7 +889,15 @@ class ProjectTaskWorker(QThread):
             instructions += "\nCurrent protocol: replace_all supports a boolean ignore_case (false by default). To remove every occurrence of a name from code and docs, use whole_word=false and ignore_case=true. Always use THIS task's scope and verified local counts, never the default folder."
             instructions += "\nPaths needed by supported operations are authorized automatically in Full access; other modes request permission. Moving/renaming the working folder is supported with complete backups, including Git metadata, and reversible path updates. Return the structured operation; do not claim that a missing folder grant makes it impossible."
             instructions += "\nRepository tools: if more evidence is needed return kind=inspect, changes=[], requests=[{action:search,query:literal} or {action:read_symbol,path:exact path,symbol:name,line:declaration line} or {action:read_section,path:exact path,line:start}]. Up to four retrieval rounds. Use stat or list_directory with path for filesystem checks. Never repeat a request. Syntax edits: structural_replace requires path,node_type,old_text,new_text,expected_count. edit_symbol requires path,symbol,line,old_text (entire declaration),new_text. semantic_rename requires path,line (1-based),character (0-based UTF-16),new_name; requires an approved compatible LSP and must never silently become a literal replacement. Imports and name references in the map are static candidates, not proof of binding."
-            response_schema = TASK_RESPONSE_SCHEMA
+            if self.after_clone:
+                instructions += (
+                    "\nGitHub checkout already completed and verified. The supplied task scope contains "
+                    "the exact local repository paths. Do not clone again or stop at a clone summary. "
+                    "Carry out the remaining user instructions there. Use inspect to locate files, then "
+                    "return a proposal for requested changes. Never claim edits were applied. "
+                    "Do not infer permission to edit an original if the user requested a separate copy."
+                )
+            response_schema = checkout_schema(self.prompt) if self.after_clone else TASK_RESPONSE_SCHEMA
             if self.read_only:
                 instructions += "\nREAD ONLY: only inspect and reply. Report findings and proposed steps, never modifications. Ignore write instructions."
                 response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
@@ -867,7 +915,13 @@ class ProjectTaskWorker(QThread):
             if max_chars < 1500:
                 raise FileAccessError("The request exceeds the available context. Shorten it or start another chat.")
             snapshots = {}
-            local_context = self.files.build_context(self.prompt, self.requested_paths, max_chars, self.progress.emit, snapshots)
+            context_paths = self.requested_paths
+            if self.after_clone and not self.ledger:
+                named = [p for p in self.files.iter_files([Path(p) for p in context_paths])
+                         if self.files.prompt_names_file(self.prompt, p)]
+                if 0 < len(named) <= 6:
+                    context_paths = named
+            local_context = self.files.build_context(self.prompt, context_paths, max_chars, self.progress.emit, snapshots)
             if self.isInterruptionRequested():
                 raise FileAccessError("Request stopped by the user.")
             context_truncated = "[CONTEXT TRUNCATED:" in local_context
@@ -957,6 +1011,8 @@ class ProjectTaskWorker(QThread):
                         self.files.require_task_scope(path, self.files.task_scopes or scopes)
                         scopes = list(self.files.task_scopes or scopes)
                     if item.get("operation") == "delete":
+                        if self.after_clone and not re.search(r"(?i)\b(?:elimina\w*|borra\w*|delete|remove)\b", self.prompt):
+                            raise FileAccessError("No se solicitó borrar el archivo. Se conservó el original.")
                         path = self.files.require_authorized(item.get("path", ""))
                         if path not in snapshots or not self.files.prompt_names_file(self.prompt, path):
                             raise FileAccessError("Only files explicitly named and read in this task can be deleted.")
@@ -1063,6 +1119,7 @@ class ChatWindow(QMainWindow):
         self.current_message: MessageWidget | None = None
         self.clone_message: MessageWidget | None = None
         self.clone_root: Path | None = None
+        self._clone_next = None
         self.clone_skipped: list[str] = []
         self.last_prompt = ""
         self._chat_navigation: list[str] = []
@@ -2281,10 +2338,16 @@ class ChatWindow(QMainWindow):
                 "The instruction exceeds the available context. Shorten the prompt or increase the context in Context settings.",
             )
             return
-        if re.search(r"(?i)\b(?:clon\w*|clone|cloning|git\s+clone)\b", prompt):
+        if (re.search(r"(?i)\b(?:clona(?:r|me|los|las|lo|la)?|clon[eé]s?|cloning|clonando|clón[aá]\w*)\b", prompt)
+                or ("github.com/" in prompt.casefold() and re.search(r"(?i)\bclon\w*", prompt))):
             self._start_clone_request(prompt)
             return
-        paths = parse_prompt_paths(prompt)
+        self._start_project_request(prompt)
+
+    def _start_project_request(self, prompt, *, checkouts=()):
+        # A continuation must never re-enter clone dispatch or reinterpret the parent
+        # destination (and every sibling repository) as the requested edit scope.
+        paths = list(map(str, checkouts)) if checkouts else parse_prompt_paths(prompt)
         if not paths and self.files.working_root and not self.files.is_authorized(self.files.working_root):
             if not self._authorize_prompt_paths([str(self.files.working_root)]):
                 return
@@ -2307,12 +2370,15 @@ class ChatWindow(QMainWindow):
                 self.files.lsp_approved = not needs_approval(self.access_mode, external=True) or QMessageBox.question(self, "Authorize local language server", "Allow a local language server for this task? It will receive an isolated copy of authorized source files.\n\n" + "\n".join(servers), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
         self.last_prompt = prompt
         self._task_message = None
-        self._add_message("user", prompt)
-        self.current_message = self._add_message("assistant", "Qwen is responding…")
+        if not checkouts:
+            self._add_message("user", prompt)
+        self._stream_buffer = ""
+        status = "Revisando el repositorio para continuar con lo solicitado…" if checkouts else "Qwen is responding…"
+        self.current_message = self._add_message("assistant", status)
         self.composer.clear()
         self._set_processing(True)
         try:
-            prior = self._bounded_history()
+            prior = [] if checkouts else self._bounded_history()
         except FileAccessError as exc:
             self._set_final(str(exc))
             self._set_processing(False)
@@ -2320,6 +2386,7 @@ class ChatWindow(QMainWindow):
         self.worker = ProjectTaskWorker(self.client, self.files, prompt, paths, prior,
                                         self.model, self.context_tokens,
                                         self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
+        self.worker.after_clone = bool(checkouts)
         self.worker.task_store = (self.workspace, self.chat["id"])
         if self.chunk_tasks and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
@@ -2339,18 +2406,28 @@ class ChatWindow(QMainWindow):
         self.worker.start()
 
     def _start_clone_request(self, prompt: str):
+        self._clone_next = None
         try:
             repositories = extract_github_repositories(prompt)
             if re.search(r"(?i)(?<![\w])[a-z]:(?![\\/])\w", prompt):
                 raise GitHubCloneError("Incomplete Windows path. Include the slash after the drive letter, e.g. E:/OriginalLibraries.")
-            candidates = clone_candidates(prompt)
+            try:
+                candidates = clone_candidates(prompt)
+            except GitHubCloneError:
+                value, ok = QInputDialog.getText(self, "GitHub", "Carpeta de destino para la clonación")
+                if not ok or not value.strip():
+                    return
+                candidates = [Path(value.strip().strip('"'))]
+                root = candidates[0]
+            else:
+                root = None
             if len(candidates) > 1:
                 selected, ok = QInputDialog.getItem(self, "GitHub", "¿Dónde clonar el original?",
                                                     [str(p) for p in candidates], 0, False)
                 if not ok:
                     return
                 root = Path(selected)
-            else:
+            elif root is None:
                 root = extract_destination_folder(prompt)
             if root is None:
                 if parse_prompt_paths(prompt):
@@ -2442,6 +2519,27 @@ class ChatWindow(QMainWindow):
             else:
                 pending.append(repository)
 
+        followup = clone_followup(prompt)
+        if (not pending and len(repositories) == 1 and followup
+                and verified_checkout(destinations[0], repositories[0])):
+            project = destinations[0]
+            if self.access_mode != "full" and QMessageBox.question(
+                    self, "Repositorio existente",
+                    f"El origen coincide. ¿Continuar con tu solicitud en {project} sin volver a clonar?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                if recorded:
+                    self._finish_clone_notice("Solicitud cancelada.", "Cancelled.")
+                return
+            if not recorded:
+                self.last_prompt = prompt
+                self._add_message("user", prompt)
+                self.composer.clear()
+            self._finish_clone_notice(f"Repositorio existente verificado · {project}", "Using existing checkout.")
+            self._clone_next = (followup, (project,))
+            self._finish_clone_workers_if_idle()
+            return
+
         if not pending:
             lines = "\n".join(f"- `{path}`" for path in skipped)
             message = "**No repositories cloned**\n\nAll of these destinations already exist; nothing was overwritten.\n\n" + lines
@@ -2465,6 +2563,8 @@ class ChatWindow(QMainWindow):
             skipped_text = "\n\nSkipped because they already exist:\n" + "\n".join(
                 f"- {path}" for path in skipped
             )
+        if followup:
+            skipped_text += "\nDespués de clonar, se revisarán los cambios solicitados con el modo de aprobación actual."
         confirmation = CloneConfirmationDialog(len(pending), root, repo_lines, skipped_text, self)
         external = not root.is_relative_to(self.files.working_root or self.workspace.projects_dir)
         review = self.access_mode != "full" and (recorded or needs_approval(self.access_mode, external=external, clone=True))
@@ -2556,6 +2656,13 @@ class ChatWindow(QMainWindow):
             lines.extend(["", "**Omitidos**", *[f"- `{path}`" for path in self.clone_skipped]])
         if errors:
             lines.extend(["", "**Errors**", *[f"- {error}" for error in errors]])
+        followup = clone_followup(self.last_prompt)
+        if followup and not self.cancelled:
+            if successes and not errors and not self.clone_skipped:
+                self._clone_next = (followup, tuple(map(Path, successes)))
+                lines.append("Continuando con el resto de la solicitud…")
+            else:
+                lines.append("La clonación no se completó para todos los destinos. No se iniciaron cambios.")
         lines.extend(["", "No commands from the repositories were executed."])
         if successes and not errors:
             heading = "Cloning complete"
@@ -2579,9 +2686,10 @@ class ChatWindow(QMainWindow):
         self._finish_clone_workers_if_idle()
 
     def _finish_clone_workers_if_idle(self):
-        if ((self.clone_plan_worker and self.clone_plan_worker.isRunning())
-                or (self.clone_worker and self.clone_worker.isRunning())):
+        # Wait for both finished signals, including any queued completion callbacks.
+        if self.clone_plan_worker is not None or self.clone_worker is not None:
             return
+        continuation, self._clone_next = self._clone_next, None
         self.clone_message = None
         self.clone_root = None
         self.clone_skipped = []
@@ -2589,6 +2697,19 @@ class ChatWindow(QMainWindow):
         self.composer.setFocus()
         self._refresh_undo()
         self._release_task_access()
+        if continuation and not self.cancelled:
+            prompt, projects = continuation
+            try:
+                for project in projects:
+                    if validate_clone_root(project) != project or not project.is_dir():
+                        raise FileAccessError(f"Repositorio no disponible: {project}")
+                    self.files.authorize_root(project)
+                self._start_project_request(prompt, checkouts=projects)
+            except (GitHubCloneError, FileAccessError, OSError) as exc:
+                self._add_message("assistant", f"No pude continuar en el repositorio: {exc}")
+                self._remember(str(exc))
+                self._release_task_access()
+                self._set_processing(False)
 
     def _bounded_history(self) -> list[dict[str, str]]:
         from RepositoryIntelligence import ContextManager
