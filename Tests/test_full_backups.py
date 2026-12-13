@@ -77,7 +77,8 @@ def test_category_and_missing_parents(project):
     assert old.read_bytes() == b"test" and not new.parent.exists()
 
 
-def test_full_mode_automatic_batches(tmp_path, monkeypatch):
+@pytest.mark.parametrize("blocks", [False, True])
+def test_full_mode_automatic_batches(tmp_path, monkeypatch, blocks):
     import time
     from PySide6.QtWidgets import QApplication
     import ChatWindow as ui
@@ -88,15 +89,21 @@ def test_full_mode_automatic_batches(tmp_path, monkeypatch):
     monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
     window = ui.ChatWindow()
     window._set_access_mode("full")
+    window.chunk_tasks = blocks
     root = store.projects_dir
-    original = root / "old.md"
+    original = root / "README.md"
     original.write_text("old")
     new = root / "one/two/new.md"
     changes = [dict(operation="delete", path=str(original)),
                dict(operation="create", path=str(new), new_text="ok")]
+    if blocks:
+        source = root / "module.py"
+        source.write_text("a = 1")
+        changes.insert(1, dict(operation="mkdir", path=str(new.parent)))
+        changes.insert(2, dict(operation="copy", path=str(source), destination=str(new.parent / source.name)))
     monkeypatch.setattr(window.client, "chat", lambda *a, **kw: dict(
         kind="proposal", changes=changes, message="Create and clean"))
-    window.composer.setPlainText("Borra los documentos viejos y crea one/two/new.md")
+    window.composer.setPlainText("Borra los documentos viejos y crea one/two/new.md con referencias")
     window.send_prompt()
     until = time.monotonic() + 8
     while window._busy() and time.monotonic() < until:
@@ -106,6 +113,10 @@ def test_full_mode_automatic_batches(tmp_path, monkeypatch):
     app.processEvents()
     assert not window._busy()
     assert new.exists() and not original.exists(), str(window.conversation)
-    window.files.undo(window.history)
+    if blocks:
+        assert (new.parent / source.name).read_text() == "a = 1"
+    while window.history.can_undo:
+        window.files.undo(window.history)
+    assert not new.parent.exists()
     assert original.read_text() == "old"
     window.close()

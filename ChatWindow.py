@@ -1059,7 +1059,7 @@ class ProjectTaskWorker(QThread):
                         path = self.files.require_authorized(item[field])
                         self.files.require_task_scope(path, self.files.task_scopes or scopes)
                         scopes = list(self.files.task_scopes or scopes)
-                if ((self.after_clone or self.files.full_access) and not self.ledger
+                if ((self.after_clone or self.files.full_access)
                         and all(item.get("operation") in {"mkdir", "create"} for item in result["changes"])):
                     pending = [item for item in result["changes"] if not self.files.creation_verified(item)]
                     if not pending:
@@ -1068,25 +1068,6 @@ class ProjectTaskWorker(QThread):
                         self.completed.emit(result)
                         return
                     result["changes"] = pending
-                changes = result["changes"]
-                if self.files.full_access and not self.ledger:
-                    batches = self.files.full_access_batches(changes)
-                    if batches:
-                        result["changes"], result["_remaining_batches"] = batches[0], batches[1:]
-                        changes = batches[0]
-                if (1 < len(changes) <= 100 and not self.ledger
-                        and all(c["operation"] in {"create", "mkdir", "delete"} for c in changes)
-                        and any(c["operation"] == "mkdir" for c in changes)):
-                    folders = sorted((c for c in changes if c["operation"] == "mkdir"),
-                                     key=lambda c: len(Path(c["path"]).parts))
-                    batches = [[c] for c in folders if not self.files.creation_verified(c)]
-                    for kind in ("create", "delete"):
-                        batch = [c for c in changes if c["operation"] == kind]
-                        if batch:
-                            batches.append(batch)
-                    if batches:
-                        result["changes"], result["_remaining_batches"] = batches[0], batches[1:]
-                        result["message"] = "Preparar estructura del proyecto"
                 if not self.ledger and self.task_store and any(item.get("operation") == "replace_all" for item in result["changes"]):
                     workspace, chat_id = self.task_store
                     roots = [self.files.require_authorized(path) for path in self.requested_paths] or [self.files.working_root]
@@ -1098,6 +1079,19 @@ class ProjectTaskWorker(QThread):
                     self.ledger.save()
                 if self.ledger and self.ledger.set_operations(result["changes"], self.files):
                     result["_ledger_ready"] = True
+                    self.completed.emit(result)
+                    return
+                # The symbol ledger declines mixed filesystem proposals. Stage these
+                # through the same sequential previews used without an inventory.
+                changes = result["changes"]
+                if self.files.full_access:
+                    batches = self.files.full_access_batches(changes)
+                else:
+                    batches = self.files.review_batches(changes)
+                if batches:
+                    result["changes"], result["_remaining_batches"] = batches[0], batches[1:]
+                elif changes and all(c.get("operation") == "mkdir" for c in changes):
+                    result.update(kind="reply", message="Already created.", changes=[], _creation_verified=True)
                     self.completed.emit(result)
                     return
                 result["_plan"] = self.files.prepare_changes(result.get("changes"), result.get("message") or "Changes", self.progress.emit)

@@ -169,7 +169,7 @@ class TaskLedger:
         allowed = {"replace_all", "replace", "delete", "rename", "move"}
         if not changes or any(item.get("operation") not in allowed for item in changes):
             self.state["status"] = "manual"
-            self.state["notes"].append("The proposal requires complex patches; it will be reviewed as one batch, without automatic block execution.")
+            self.state["notes"].append("The proposal uses the standard change workflow outside the symbol queue.")
             self.save()
             return False
         units, groups = [], {}

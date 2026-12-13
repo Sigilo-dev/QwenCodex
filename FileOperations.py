@@ -670,6 +670,35 @@ class FileOperations:
                 kept.append({"operation": "delete", "path": str(path), "expected_sha256": verified[path]})
         return kept, skipped
 
+    def review_batches(self, changes):
+        """Split folder operations while keeping each approval explicit."""
+        if not 1 <= len(changes) <= 100:
+            raise FileAccessError("Limit each proposal to 100 operations.")
+        folders = sorted((c for c in changes if c["operation"] == "mkdir"),
+                         key=lambda c: len(Path(c["path"]).parts))
+        batches = [[c] for c in folders if not self.creation_verified(c)]
+        pending = []
+        for item in changes:
+            op = item["operation"]
+            if op == "mkdir":
+                continue
+            if op in {"copy", "move_directory"} or (
+                    op in {"rename", "move"} and self._model_path(item["path"]).is_dir()):
+                if pending:
+                    batches.append(pending)
+                    pending = []
+                batches.append([item])
+            else:
+                pending.append(item)
+        if folders and all(c["operation"] in {"create", "delete"} for c in pending):
+            for kind in ("create", "delete"):
+                group = [c for c in pending if c["operation"] == kind]
+                if group:
+                    batches.append(group)
+        elif pending:
+            batches.append(pending)
+        return batches
+
     def full_access_batches(self, changes):
         """Create missing parents through the normal journal, never during preview."""
         if not 1 <= len(changes) <= 100:
@@ -682,6 +711,8 @@ class FileOperations:
                       self._model_path(item["destination"]) if "destination" in item else None)
             if target:
                 parent = target if op == "mkdir" else target.parent
+                if op == "mkdir" and target.exists() and not target.is_dir():
+                    raise FileAccessError(f"A file occupies the requested folder: {target}")
                 while not parent.exists():
                     if parent == parent.parent:
                         raise FileAccessError("Destination drive is unavailable.")
