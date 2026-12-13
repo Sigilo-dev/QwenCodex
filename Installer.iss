@@ -17,7 +17,8 @@ OutputBaseFilename=QwenCodex-Setup-{#AppVersion}
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=no
+RestartApplications=no
 UninstallDisplayIcon={app}\QwenCodex.exe
 
 [Languages]
