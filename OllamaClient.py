@@ -5,6 +5,7 @@ import re
 import urllib.error
 import urllib.request
 import threading
+import time
 from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
@@ -17,9 +18,21 @@ class OllamaError(RuntimeError):
 
 
 class OllamaResponseError(OllamaError):
-    def __init__(self, message: str, code: str, metadata: dict):
+    def __init__(self, message: str, code: str, metadata: dict, *, partial_text=""):
         super().__init__(message)
         self.code, self.metadata = code, metadata
+        self.partial_text = partial_text
+
+
+class _DraftRejected(Exception):
+    pass
+
+
+def _draft_option_rejected(detail: str) -> bool:
+    text = detail.casefold()
+    return (any(key in text for key in ("draft_num_predict", "draft-mtp", "speculative", "mtp"))
+            and any(word in text for word in ("unsupported", "not supported", "unknown",
+                                              "invalid option", "unrecognized", "not available")))
 
 
 class OllamaClient:
@@ -30,6 +43,8 @@ class OllamaClient:
         self.response = None
         self.active_context = 0
         self.model_limits = {}
+        self.mtp_enabled = False
+        self._mtp_unavailable = set()
 
     def model_context(self, model):
         if model not in self.model_limits:
@@ -106,6 +121,22 @@ class OllamaClient:
         if document:
             body.pop("format")
             body["options"]["num_predict"] = max(512, min(12000, num_ctx - 1536))
+        attempted = self.mtp_enabled and model not in self._mtp_unavailable
+        if attempted:
+            body["options"]["draft_num_predict"] = 3
+        try:
+            return self._collect_chat(body, on_text, on_progress, document,
+                                      "requested" if attempted else "fallback" if self.mtp_enabled else "off")
+        except _DraftRejected:
+            self._mtp_unavailable.add(model)
+            del body["options"]["draft_num_predict"]
+            if self.cancelled.is_set():
+                raise OllamaError("Solicitud detenida por el usuario.")
+            if on_progress:
+                on_progress("Ollama rechazó MTP. Continuando con la configuración estándar…")
+            return self._collect_chat(body, on_text, on_progress, document, "fallback")
+
+    def _collect_chat(self, body, on_text, on_progress, document, mtp):
         request = urllib.request.Request(
             f"{self.base_url}/api/chat",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -117,10 +148,27 @@ class OllamaClient:
         final_event = None
         received = 0
         next_update = 0
+        next_text_update = 0.0
+        started = time.monotonic()
+        first_content_ms = None
+
+        def show_text(raw):
+            nonlocal last_displayed
+            if on_text:
+                partial = self._partial_message(raw)
+                if partial is not None and partial.startswith(last_displayed):
+                    delta = partial[len(last_displayed):]
+                    if delta:
+                        on_text(delta)
+                    last_displayed = partial
+
         try:
             response = self.opener.open(request, timeout=120)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:800]
+            with exc:
+                detail = exc.read(800).decode("utf-8", errors="replace")
+            if mtp == "requested" and exc.code in {400, 422, 500} and _draft_option_rejected(detail):
+                raise _DraftRejected from exc
             raise OllamaError(f"Ollama devolvió HTTP {exc.code}: {detail}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise OllamaError(
@@ -142,22 +190,23 @@ class OllamaClient:
                     except (UnicodeDecodeError, ValueError) as exc:
                         raise OllamaError("Ollama envió una respuesta de streaming no válida.") from exc
                     if event.get("error"):
-                        raise OllamaError(str(event["error"]))
+                        detail = str(event["error"])
+                        if mtp == "requested" and not pieces and _draft_option_rejected(detail):
+                            raise _DraftRejected
+                        raise OllamaError(detail)
                     message = event.get("message") or {}
                     content = message.get("content", "")
                     if content:
+                        if first_content_ms is None:
+                            first_content_ms = round((time.monotonic() - started) * 1000, 2)
                         pieces.append(content)
                         received += len(content)
                         if on_progress and received >= next_update:
                             on_progress(f"Receiving structured response... {received:,} characters.")
                             next_update = received + 512
-                        if on_text:
-                            partial = self._partial_message("".join(pieces))
-                            if partial is not None and partial.startswith(last_displayed):
-                                delta = partial[len(last_displayed):]
-                                if delta:
-                                    on_text(delta)
-                                last_displayed = partial
+                        if on_text and time.monotonic() >= next_text_update:
+                            show_text("".join(pieces))
+                            next_text_update = time.monotonic() + 0.05
                     if event.get("done"):
                         final_event = event
                         break
@@ -166,15 +215,21 @@ class OllamaClient:
         finally:
             self.response = None
 
+        if self.cancelled.is_set():
+            raise OllamaError("Solicitud detenida por el usuario.")
         raw_text = "".join(pieces).strip()
-        metadata = {key: (final_event or {}).get(key) for key in ("done_reason", "eval_count", "prompt_eval_count")}
-        metadata["response_chars"] = len(raw_text)
+        show_text(raw_text)
+        metrics = ("done_reason", "eval_count", "prompt_eval_count", "total_duration",
+                   "load_duration", "prompt_eval_duration", "eval_duration")
+        metadata = {key: (final_event or {}).get(key) for key in metrics}
+        metadata.update(response_chars=len(raw_text), requested_context=body["options"]["num_ctx"],
+                        mtp=mtp, first_content_ms=first_content_ms)
         if final_event is None:
             raise OllamaResponseError("La conexión terminó antes de completar la propuesta. No se aplicaron cambios.", "incomplete_stream", metadata)
         if final_event.get("done_reason") == "length":
             raise OllamaResponseError(
                 f"La respuesta alcanzó el límite de salida ({body['options']['num_predict']} tokens) y quedó incompleta. Reduce el lote o usa un reemplazo masivo. No se aplicaron cambios.",
-                "output_limit", metadata,
+                "output_limit", metadata, partial_text=raw_text if document else "",
             )
         if not raw_text:
             raise OllamaError("Ollama terminó sin devolver contenido.")

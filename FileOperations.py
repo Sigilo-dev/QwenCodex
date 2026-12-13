@@ -1,7 +1,7 @@
 from __future__ import annotations
 import difflib, hashlib, os, re, shutil, tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Iterable
 
 SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml",".lock",".mjs",".cjs",".ndjson",".jsonl",".sh",".cpp",".h",".swift",".mdc",".svg",".tsv"}
@@ -25,6 +25,17 @@ class FileAccessError(Exception):
     pass
 
 @dataclass(frozen=True)
+class FileCreationIntent:
+    path: str
+    literal_text: str | None = None
+
+    def as_change(self) -> dict[str, str]:
+        if self.literal_text is None:
+            raise ValueError("No literal file content was supplied.")
+        return {"operation": "create", "path": self.path, "new_text": self.literal_text}
+
+
+@dataclass(frozen=True)
 class DecodedText:
     text: str
     encoding: str
@@ -43,6 +54,85 @@ class PreparedChanges:
     operation_id: str | None = None
     validation: dict | None = None
     task_scopes: tuple[Path, ...] = ()
+    exclusive_creations: tuple[Path, ...] = ()
+
+
+_FILE_CREATION_REQUEST = re.compile(
+    r"""(?ix)^\s*(?:(?:por\s+favor|please)[, ]+)?"""
+    r"""(?:crea(?:r)?\s+(?:(?:el|un)\s+)?archivo(?:\s+llamado)?"""
+    r"""|create\s+(?:(?:the|a)\s+)?file(?:\s+(?:named|called))?)\s+"""
+    r"""(?P<path>"[^"\r\n]+"|'[^'\r\n]+'|`[^`\r\n]+`|[^\s"'<>`]+)"""
+    r"""(?P<tail>[^\r\n]*)\s*$"""
+)
+_WORKING_DIRECTORY_PHRASE = re.compile(
+    r"(?i)^\s+(?:en\s+(?:la\s+)?carpeta\s+de\s+trabajo"
+    r"|in\s+(?:the\s+)?working\s+(?:folder|directory))(?=\s|[.]?$)"
+)
+_LITERAL_FILE_LINE = re.compile(
+    r"(?i)^\s+(?:con\s+una\s+(?:sola\s+)?l[ií]nea\s+que\s+diga"
+    r"|with\s+(?:a\s+(?:single\s+)?|one\s+)line\s+that\s+says)"
+    r"\s*:?\s+(?P<content>.+)$"
+)
+_QUOTED_FILE_TEXT = re.compile(
+    r"(?i)^\s+(?:con\s+(?:el\s+)?(?:texto|contenido)(?:\s+literal)?"
+    r"|with\s+(?:the\s+)?(?:literal\s+)?(?:text|content))"
+    r"\s*:?\s+(?P<content>.+)$"
+)
+_FILE_CONTENT_DESCRIPTION = re.compile(r"(?i)^\s+(?:con|with)\s+")
+_EXTRA_ACTION = re.compile(
+    r"(?i)(?:[.;!?]\s+|\b(?:y|luego|despu[eé]s|and|then)\s+)"
+    r"(?:crea|create|genera|generate|escribe|write|edita|edit|abre|open|"
+    r"borra|delete|elimina|remove|mueve|move|renombra|rename|ejecuta|run)\b"
+)
+
+
+def parse_file_creation_intent(prompt: str) -> FileCreationIntent | None:
+    """Recognize requests that start by explicitly creating a single named file."""
+    request = _FILE_CREATION_REQUEST.fullmatch(prompt.strip())
+    if not request:
+        return None
+    raw_path, tail = request.group("path", "tail")
+    quoted_path = raw_path[0] in ('"', "'", "`")
+    path = raw_path[1:-1] if quoted_path else raw_path.removesuffix(".")
+    windows_path = PureWindowsPath(path)
+    segments = windows_path.parts[1:] if windows_path.anchor else windows_path.parts
+    if not path or not segments or path.endswith(("/", "\\")):
+        return None
+    if (windows_path.is_reserved() or windows_path.drive and not windows_path.root
+            or any(ch in path for ch in '<>|?*\0')
+            or any(part == ".." or part.endswith((".", " ")) or ":" in part for part in segments)):
+        return None
+    if not quoted_path and (path.casefold() in {"new", "named", "called", "nuevo", "llamado"}
+                            or path.endswith((",", ";", "!", "?")) or raw_path.endswith(".") and tail.strip()):
+        return None
+
+    tail = _WORKING_DIRECTORY_PHRASE.sub("", tail, count=1)
+    if tail.strip() in {"", "."}:
+        return FileCreationIntent(path)
+
+    line = _LITERAL_FILE_LINE.fullmatch(tail)
+    literal = line or _QUOTED_FILE_TEXT.fullmatch(tail)
+    if not literal:
+        if _FILE_CONTENT_DESCRIPTION.match(tail) and not _EXTRA_ACTION.search(tail):
+            return FileCreationIntent(path)
+        return None
+    content = literal.group("content").rstrip()
+    if not content:
+        return None
+    if content[0] in ('"', "'", "`", "“", "«"):
+        end_quote = {"“": "”", "«": "»"}.get(content[0], content[0])
+        closing = content.find(end_quote, 1)
+        if closing <= 0 or content[closing + 1:].strip() not in {"", "."}:
+            return None
+        content = content[1:closing]
+    elif _EXTRA_ACTION.search(content) or any(ch in content for ch in ";\x60“«"):
+        return None
+    elif not line:
+        return FileCreationIntent(path)
+    else:
+        # Quote a terminal period when it belongs to the line, not to the request.
+        content = content.removesuffix(".")
+    return FileCreationIntent(path, content + ("\n" if line else ""))
 
 
 def is_link(path: Path) -> bool:
@@ -733,6 +823,22 @@ class FileOperations:
                    for path in sorted(folders, key=lambda p: (len(p.parts), str(p)))]
         return parents + batches
 
+    def validate_file_creation_intent(self, intent: FileCreationIntent, changes: list[dict]):
+        """Guard an explicit file target before any proposal can reach batching."""
+        requested_path = self.resolve_path(intent.path)
+        if len(changes) != 1:
+            raise FileAccessError("An explicit file creation needs one matching create operation.")
+        item = changes[0]
+        raw = item.get("path")
+        if (item.get("operation") != "create" or not isinstance(raw, str) or not raw.strip()
+                or self.resolve_path(raw.strip()) != requested_path):
+            raise FileAccessError("Use create for the requested file path.")
+        content = item.get("new_text")
+        if not isinstance(content, str):
+            raise FileAccessError("The create operation requires text content.")
+        if intent.literal_text is not None and normalize_newlines(content) != intent.literal_text:
+            raise FileAccessError("The create operation must preserve the requested literal content.")
+
     def creation_verified(self, item):
         """A path alone is not evidence that a requested file has the right content."""
         path = self._model_path(item.get("path", ""))
@@ -788,6 +894,7 @@ class FileOperations:
         paths, before, virtual = {}, {}, {}
         replacements = 0
         deletions, bulk = [], False
+        exclusive_creations = []
         def key(path): return str(path).casefold()
         def register(raw, allow_missing=False):
             path = self._model_path(raw)
@@ -880,8 +987,11 @@ class FileOperations:
 
             elif op == "create":
                 k, path = register(item.get("path", ""), allow_missing=True)
-                if not self.full_access and (virtual[k] is not None or path.exists()):
+                exclusive = item.get("exclusive_create") is True
+                if (exclusive or not self.full_access) and (virtual[k] is not None or path.exists()):
                     raise FileAccessError(f"An existing file will not be overwritten: {path}")
+                if exclusive:
+                    exclusive_creations.append(path)
                 self._check_supported(path)
                 self._ensure_parent(path)
                 content = item.get("new_text")
@@ -947,7 +1057,8 @@ class FileOperations:
             if pending_references:
                 validation["reference_review"] = list(dict.fromkeys(pending_references))[:10]
         return PreparedChanges(before, after, hashes, self._make_diffs(before, after), label,
-                               deleted_files=tuple(deletions), bulk=bulk, validation=validation, task_scopes=tuple(self.task_scopes))
+                               deleted_files=tuple(deletions), bulk=bulk, validation=validation, task_scopes=tuple(self.task_scopes),
+                               exclusive_creations=tuple(exclusive_creations))
 
     def _prepare_copy(self, source, destination, label):
         overwrite = self.full_access and source.is_file() and destination.is_file()
@@ -1029,8 +1140,8 @@ class FileOperations:
         return result
 
     @staticmethod
-    def _atomic_write(path: Path, data: bytes):
-        mode = path.stat().st_mode if path.exists() else None
+    def _atomic_write(path: Path, data: bytes, *, exclusive=False):
+        mode = path.stat().st_mode if not exclusive and path.exists() else None
         temporary = None
         try:
             with tempfile.NamedTemporaryFile("wb", dir=path.parent, prefix=".qwenlocal-",
@@ -1041,10 +1152,22 @@ class FileOperations:
                 os.fsync(handle.fileno())
             if mode is not None:
                 os.chmod(temporary, mode)
-            os.replace(temporary, path)
+            if not exclusive:
+                os.replace(temporary, path)
+            elif os.name == "nt":
+                os.rename(temporary, path)
+            else:
+                # POSIX rename replaces the destination. A hard link publishes only to an absent path.
+                os.link(temporary, path)
         finally:
             if temporary and temporary.exists():
                 temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _matches_file_state(path: Path, expected: str | None) -> bool:
+        if expected is None:
+            return not path.exists() and not is_link(path)
+        return not is_link(path) and path.is_file() and tree_file_hash(path) == expected
 
     def apply_changes(self, plan: PreparedChanges, history, on_progress=None):
         scoped_paths = list(plan.expected_hashes)
@@ -1062,11 +1185,9 @@ class FileOperations:
                 on_progress("Preparing the validated folder operation…")
             return self._apply_directory(plan, history)
         for path, expected in plan.expected_hashes.items():
-            if expected is None:
-                if path.exists():
-                    raise FileAccessError(f"The destination changed after preview: {path}")
-            elif not path.is_file() or sha256(path.read_bytes()) != expected:
-                raise FileAccessError(f"The file changed after preview: {path}")
+            if not self._matches_file_state(path, expected):
+                target = "destination" if expected is None else "file"
+                raise FileAccessError(f"The {target} changed after preview: {path}")
         for path, data in plan.after.items():
             self.require_authorized(path)
             if path.is_symlink() or path.parent.is_symlink():
@@ -1084,32 +1205,37 @@ class FileOperations:
         try:
             for path, expected in plan.expected_hashes.items():
                 self.require_authorized(path)
-                actual = sha256(path.read_bytes()) if path.is_file() else None
-                if actual != expected:
-                    raise FileAccessError(f"The file changed while it was being backed up: {path}")
+                if not self._matches_file_state(path, expected):
+                    raise FileAccessError(f"The target changed while it was being backed up: {path}")
             mutated = True
             if on_progress:
                 on_progress("Backups saved. Applying the validated batch…")
             for path, data in plan.after.items():
                 self.require_authorized(path)
                 if data is not None:
-                    actual = sha256(path.read_bytes()) if path.is_file() else None
-                    if actual != plan.expected_hashes[path]:
+                    if not self._matches_file_state(path, plan.expected_hashes[path]):
                         raise FileAccessError(f"Concurrent edit detected before writing: {path}")
-                    touched.add(path)
-                    self._atomic_write(path, data)
+                    if path in plan.exclusive_creations:
+                        try:
+                            self._atomic_write(path, data, exclusive=True)
+                        except FileExistsError as exc:
+                            raise FileAccessError(f"An existing file will not be overwritten: {path}") from exc
+                        touched.add(path)
+                    else:
+                        touched.add(path)
+                        self._atomic_write(path, data)
             for path, data in plan.after.items():
                 if data is None:
                     self.require_authorized(path)
-                    actual = sha256(path.read_bytes()) if path.is_file() else None
-                    if actual != plan.expected_hashes[path]:
+                    if not self._matches_file_state(path, plan.expected_hashes[path]):
                         raise FileAccessError(f"Concurrent edit detected before deletion: {path}")
                     touched.add(path)
                     path.unlink(missing_ok=True)
             for path, data in plan.after.items():
                 self.require_authorized(path)
-                if (data is None and path.exists()) or (data is not None and (not path.is_file() or sha256(path.read_bytes()) != sha256(data))):
-                    raise FileAccessError(f"Written content failed verification: {path}")
+                expected = sha256(data) if data is not None else None
+                if not self._matches_file_state(path, expected):
+                    raise FileAccessError(f"Applied file type or content failed verification: {path}")
             entry["validation"] = plan.validation or {"syntax_passed": [], "types": "not run", "tests": "not run", "behavior": "not verified"}
             history.commit(entry)
         except Exception:
@@ -1165,11 +1291,16 @@ class FileOperations:
                     raise FileAccessError("The source changed while it was being backed up.")
                 os.rename(source, destination)
             applied = True
+            if operation["operation"] == "mkdir":
+                self.require_authorized(source)
+                if not source.is_dir():
+                    raise FileAccessError(f"Created folder failed type verification: {source}")
             history.commit(entry)
         except Exception:
             if applied:
                 if operation["operation"] == "mkdir":
-                    source.rmdir()
+                    if source.exists() or is_link(source):
+                        self.undo_directory(operation)
                 elif operation["operation"] == "copy_directory":
                     self.undo_directory(operation)
                 else:
@@ -1191,6 +1322,8 @@ class FileOperations:
     def undo_directory(self, operation):
         source = self.require_authorized(operation["path"])
         if operation["operation"] == "mkdir":
+            if not source.is_dir():
+                raise FileAccessError("The created folder changed type; the current path was preserved.")
             if any(source.iterdir()):
                 raise FileAccessError("The created folder now contains files; it will not be removed.")
             source.rmdir()

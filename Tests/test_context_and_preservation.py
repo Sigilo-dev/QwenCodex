@@ -128,3 +128,30 @@ def test_one_creation_only_retry_and_no_delete(tmp_path):
     assert results[0]["_plan"].directory_operation["operation"] == "mkdir"
     assert "LICENSE" in results[0]["_preserved"]
     assert original.read_text() == "keep me"
+
+
+
+def test_context_facts_and_experimental_options_are_per_chat(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    first = window.chat["id"]
+    window._set_inference_profile(True, True)
+    window._context_status(262144, 16384)
+    window.composer.setPlainText("abcdabcd")
+    assert "Activo 16,384" in window.context_label.text()
+    assert "Borrador ~2" in window.context_label.text()
+    assert "Ventana solicitada 8,192" in window.context_label.toolTip()
+    assert window.client.mtp_enabled
+    window.new_chat()
+    assert window._inference_profile() == (False, False)
+    assert not window.client.mtp_enabled
+    window._load_chat(first)
+    assert window._inference_profile() == (True, True)
+    assert window.client.mtp_enabled
+    assert "mtp_enabled" not in store.state.get("settings", {})
+    assert "_inference_profiles" not in window.chat
+    window.close()
+    app.processEvents()
