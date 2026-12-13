@@ -262,3 +262,32 @@ def test_edit_intent_is_not_a_check(tmp_path):
         assert Documents.edit_target(request, [], {1: str(target)}, tmp_path) == target
     for request in ("¿Existe el calendario?", "Ábrelo", "No lo modifiques", "Crea otro archivo"):
         assert Documents.edit_target(request, [], {1: str(target)}, tmp_path) is None
+
+
+def test_snapshot_edits_preserve_original_offsets_and_blank_line_spaces():
+    source = "alpha\n    \nbeta\ngamma\n"
+    edits = [{"old_text": "alpha\n\nbeta", "new_text": "alpha\n\nbeta\ngamma"},
+             {"old_text": "gamma", "new_text": "changed"}]
+    assert Documents.resolve_edits(source, edits) == ("alpha\n    \nbeta\ngamma\nchanged\n", 2)
+
+
+def test_edit_conflict_hints_never_apply_approximate_matches():
+    source = "header\nconst month = 2;\nfooter"
+    with pytest.raises(Documents.PatchConflict) as caught:
+        Documents.resolve_edits(source, [{"old_text": "const month = 1;", "new_text": "incorrect"}])
+    assert "const month = 2;" in caught.value.hint
+    with pytest.raises(Documents.PatchConflict):
+        Documents.resolve_edits("aa aa", [{"old_text": "aa", "new_text": "b"}])
+    with pytest.raises(Documents.PatchConflict):
+        Documents.resolve_edits("abcdef", [{"old_text": "abc", "new_text": "1"},
+                                            {"old_text": "cde", "new_text": "2"}])
+
+
+def test_same_insertion_inside_two_contexts_is_applied_once():
+    source = "top\nleft\nright\nbottom"
+    edits = [dict(old_text="left\nright", new_text="left\ninserted\nright"),
+             dict(old_text=source, new_text="top\nleft\ninserted\nright\nbottom")]
+    assert Documents.resolve_edits(source, edits) == ("top\nleft\ninserted\nright\nbottom", 1)
+    edits[1]["new_text"] = "top\nleft\nother\nright\nbottom"
+    with pytest.raises(Documents.PatchConflict):
+        Documents.resolve_edits(source, edits)

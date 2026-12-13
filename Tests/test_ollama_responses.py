@@ -356,3 +356,18 @@ def test_stalled_thinking_retries_once_without_thinking():
     client.on_thinking = lambda text: None
     assert client.chat([], "local", 8192)["message"] == "OK"
     assert calls == [True, False]
+
+
+def test_long_edit_planning_reserves_a_direct_attempt():
+    client = client_with('{"edits":[]}')
+    original = client.opener.open
+    calls = []
+    def opened(request, timeout):
+        calls.append(json.loads(request.data)["think"])
+        if len(calls) == 1:
+            return Response([{"message": {"thinking": " ".join(map(str, range(1600)))}}])
+        return original(request, timeout)
+    client.opener.open = opened
+    client.on_thinking = lambda text: None
+    assert client.chat([], "local", 8192, schema={"properties":{"edits":{}}})["edits"] == []
+    assert calls == [True, False]

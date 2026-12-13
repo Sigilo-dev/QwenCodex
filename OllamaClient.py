@@ -161,7 +161,7 @@ class OllamaClient:
                     raise OllamaError("Solicitud detenida por el usuario.")
                 body["think"] = False
                 if on_progress:
-                    on_progress("Detecté razonamiento repetitivo. Reintentando una vez sin razonamiento adicional…")
+                    on_progress("El razonamiento se prolongó o se repitió. Reintentando una vez sin razonamiento adicional…")
             except _OptionRejected as exc:
                 if self.cancelled.is_set():
                     raise OllamaError("Solicitud detenida por el usuario.")
@@ -194,6 +194,8 @@ class OllamaClient:
         next_thinking_update = 0.0
         thinking_batch = []
         thinking_chars = 0
+        schema = body.get("format")
+        edit_request = isinstance(schema, dict) and "edits" in schema.get("properties", {})
         recent_thought = ""
         next_check = 512
 
@@ -254,7 +256,7 @@ class OllamaClient:
                             recent_thought = (recent_thought + thinking)[-4096:]
                             if thinking_chars >= next_check:
                                 next_check = thinking_chars + 64
-                                if repeated_thinking(recent_thought):
+                                if repeated_thinking(recent_thought) or (edit_request and thinking_chars >= 5200):
                                     raise _RepeatedThinking
                         thinking_batch.append(thinking)
                         now = time.monotonic()
