@@ -211,7 +211,14 @@ class OllamaClient:
                         final_event = event
                         break
         except (urllib.error.URLError, OSError) as exc:
+            if self.cancelled.is_set():
+                raise OllamaError("Solicitud detenida por el usuario.") from exc
             raise OllamaError("La conexión con Ollama se interrumpió durante la respuesta.") from exc
+        except AttributeError as exc:
+            # HTTPResponse may clear its buffered reader while another thread iterates it.
+            if self.cancelled.is_set():
+                raise OllamaError("Solicitud detenida por el usuario.") from exc
+            raise
         finally:
             self.response = None
 

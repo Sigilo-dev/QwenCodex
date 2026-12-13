@@ -294,3 +294,20 @@ def test_wrong_file_type_is_corrected_once_before_preview(tmp_path):
     target = tmp_path / "note.txt"
     assert not errors and client.calls == 2 and not target.exists()
     assert results[0]["_plan"].after == {target: b"hello"}
+
+
+
+def test_cancel_during_response_read_reports_a_stopped_request():
+    from OllamaClient import OllamaError
+
+    client = OllamaClient()
+
+    class ClosingResponse(Response):
+        def __iter__(self):
+            client.cancelled.set()
+            raise AttributeError("buffer closed while reading")
+
+    client.opener.open = lambda request, timeout: ClosingResponse([])
+    with pytest.raises(OllamaError, match="detenida por el usuario"):
+        client.chat([], "local", 8192, document=True)
+    assert client.response is None
