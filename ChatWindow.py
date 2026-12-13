@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QTextBrowser,
     QListWidget, QListWidgetItem, QComboBox, QCheckBox,
     QToolButton, QVBoxLayout, QWidget,
-    QSizeGrip, QInputDialog,
+    QSizeGrip, QInputDialog, QStackedWidget,
 )
 
 from ChangeHistory import ChangeHistory
@@ -1457,7 +1457,7 @@ class ChatWindow(Navigation, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
-        self.setWindowTitle("QN Codex")
+        self.setWindowTitle("Qwen Codex")
         self.setWindowIcon(QIcon(str(self._icon_path())))
         self.resize(1360, 880)
         self.setMinimumSize(600, 480)
@@ -1743,7 +1743,7 @@ class ChatWindow(Navigation, QMainWindow):
         composer.setSpacing(2)
         self.composer = Composer()
         self.composer.setObjectName("composer")
-        self.composer.setPlaceholderText("Work with QN Codex")
+        self.composer.setPlaceholderText("Work with Qwen Codex")
         self.composer.send_requested.connect(self.send_prompt)
         composer.addWidget(self.composer)
         self.tool_row = QWidget()
@@ -1792,7 +1792,10 @@ class ChatWindow(Navigation, QMainWindow):
         foot.addStretch()
         self.footer = footer
         main.addWidget(self.footer)
-        shell.addWidget(content, 1)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(content)
+        self.repo_page = self.plugins_page = self.forward_page = None
+        shell.addWidget(self.pages, 1)
         self._build_menus()
 
     def _build_access_menu(self):
@@ -2023,6 +2026,7 @@ class ChatWindow(Navigation, QMainWindow):
         self._toggle_bottom_action.setChecked(visible)
 
     def _toggle_find(self, visible=None):
+        self.show_chat()
         show = not self.find_bar.isVisible() if visible is None else bool(visible)
         self.find_bar.setVisible(show)
         if show:
@@ -2063,6 +2067,7 @@ class ChatWindow(Navigation, QMainWindow):
         QMessageBox.information(self, "Keyboard shortcuts", "Ctrl+N  New chat\nCtrl+O  Open folder\nCtrl+U  Attach files\nF11  Full screen\nEnter  Send\nCtrl+Enter  New line\nCtrl+F  Find in chat\nCtrl+Shift+S  Toggle sidebar\nCtrl+J  Toggle bottom panel\nAlt+Left / Alt+Right  Back / Forward\nCtrl+Z / Ctrl+Y  Undo / Redo text editing")
 
     def _record_navigation(self, chat_id):
+        self.forward_page = None
         if self._chat_navigation_index + 1 < len(self._chat_navigation):
             self._chat_navigation = self._chat_navigation[:self._chat_navigation_index + 1]
         if not self._chat_navigation or self._chat_navigation[-1] != chat_id:
@@ -2072,10 +2077,17 @@ class ChatWindow(Navigation, QMainWindow):
 
     def _update_navigation_actions(self):
         if hasattr(self, "back_button"):
-            self.back_button.setEnabled(self._chat_navigation_index > 0)
-            self.forward_button.setEnabled(self._chat_navigation_index + 1 < len(self._chat_navigation))
+            self.back_button.setEnabled(self.pages.currentIndex() != 0 or self._chat_navigation_index > 0)
+            self.forward_button.setEnabled(self.pages.currentIndex() == 0 and (self.forward_page is not None or self._chat_navigation_index + 1 < len(self._chat_navigation)))
 
     def _navigate_chat(self, direction):
+        if self.pages.currentIndex():
+            if direction < 0:
+                self.show_chat(remember=True)
+            return
+        if direction > 0 and self.forward_page is not None and not self._busy():
+            self.show_page(self.forward_page)
+            return
         target = self._chat_navigation_index + direction
         if not 0 <= target < len(self._chat_navigation) or self._busy():
             return
@@ -2255,6 +2267,10 @@ class ChatWindow(Navigation, QMainWindow):
         self.empty_state.show()
 
     def _load_chat(self, chat_id, record_navigation=True):
+        if self.pages.currentIndex():
+            self.show_chat()
+            if chat_id == self.chat["id"]:
+                return
         if self.background.contains(chat_id):
             self.statusBar().showMessage("Analysis pending. Right-click to cancel.", 4000)
             return
@@ -2648,6 +2664,7 @@ class ChatWindow(Navigation, QMainWindow):
             self._show_working_folder()
 
     def new_chat(self):
+        self.show_chat()
         if self._busy():
             return
         self._save_chat()
@@ -3765,7 +3782,9 @@ class ChatWindow(Navigation, QMainWindow):
             return
         if self._pending_change:
             self._resolve_change_preview(False)
-        active = self._busy() or bool(self.background.jobs)
+        if self.repo_page:
+            self.repo_page.finish_read()
+        active = self._busy() or bool(self.background.jobs) or bool(self.repo_page and self.repo_page.running())
         if active:
             QMessageBox.information(
                 self, "Request in progress",

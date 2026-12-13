@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QSize, QTimer, QPoint
 from PySide6.QtWidgets import (QApplication, QLineEdit, QMenu, QFileDialog, QMessageBox, QHBoxLayout,
                                QListWidgetItem, QToolButton, QFrame, QStyledItemDelegate, QStyle,
                                QStyleOptionViewItem, QLabel, QListWidget, QPushButton)
-from LocalControls import Monitor, RepositoryDialog
+from LocalControls import Monitor, RepositoryPage, PluginsPage
 
 ROLE = Qt.ItemDataRole.UserRole
 
@@ -38,7 +38,7 @@ class ChatDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(painter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        selected = bool(index.data(ROLE + 3))
+        selected = bool(index.data(ROLE + 3)) and not self.parent().property("toolActive")
         dark = palette.color(palette.ColorRole.Text).lightness() > 128
         if kind in ("chat", "project") and (hover or selected):
             painter.setBrush(QColor(("#282828" if selected else "#242424") if dark else
@@ -83,7 +83,7 @@ class Navigation:
         self.archive_mode = False
         self.folded = set(self.workspace.state.get("collapsed_sections", []))
         row = QHBoxLayout()
-        brand = QLabel("QN Codex")
+        brand = QLabel("Qwen Codex")
         brand.setObjectName("brand")
         row.addWidget(brand)
         row.addStretch()
@@ -99,6 +99,8 @@ class Navigation:
         self.new_chat_button = self._sidebar_action("square-pen", "New Chat", "New Chat (Ctrl+N)", self.new_chat)
         self.repo_button = self._sidebar_action("git-pull-request", "Repository", "Clone, commit and push", self.repository)
         self.plugins_button = self._sidebar_action("blocks", "Plugins", "Local skills", self.plugins)
+        self.repo_button.setCheckable(True)
+        self.plugins_button.setCheckable(True)
         for button in (self.new_chat_button, self.repo_button, self.plugins_button):
             button.setIconSize(QSize(20,20))
             nav.addWidget(button)
@@ -258,43 +260,47 @@ class Navigation:
         menu.exec(pos)
         menu.deleteLater()
 
+    def show_chat(self, remember=False):
+        if not self.pages.currentIndex():
+            return
+        self.forward_page = self.pages.currentWidget() if remember else None
+        self.pages.setCurrentIndex(0)
+        self.sync_page()
+        self.composer.setFocus()
+
+    def sync_page(self):
+        current = self.pages.currentWidget()
+        self.repo_button.setChecked(current is self.repo_page)
+        self.plugins_button.setChecked(current is self.plugins_page)
+        self.chats_list.setProperty("toolActive", bool(self.pages.currentIndex()))
+        self.chats_list.viewport().update()
+        self._update_navigation_actions()
+
+    def show_page(self, page):
+        if self.pages.currentWidget() is page:
+            self.show_chat(remember=True)
+            return
+        self.forward_page = None
+        if self.pages.indexOf(page) < 0:
+            self.pages.addWidget(page)
+        self.pages.setCurrentWidget(page)
+        page.activate()
+        self.sync_page()
+
     def repository(self):
         if not self._busy():
-            dialog = RepositoryDialog(self)
-            dialog.exec()
-            dialog.deleteLater()
+            if self.repo_page is None:
+                self.repo_page = RepositoryPage(self)
+            self.show_page(self.repo_page)
 
     def plugins(self):
-        if self._busy():
-            return
-        menu = QMenu(self)
-        menu.addSection("Local skills")
-        settings = self.workspace.state
-        skills = settings.setdefault("skills", {})
-        for name, content in skills.items():
-            sub = menu.addMenu(name)
-            sub.addAction("Insert into draft", lambda checked=False, s=content: self.composer.insertPlainText(s+"\n"))
-            sub.addAction("Remove", lambda checked=False, n=name: (skills.pop(n), self.workspace.save()))
-        def add():
-            path, _ = QFileDialog.getOpenFileName(self, "Import local instructions", "", "Skills (*.md *.txt)")
-            if not path:
-                return
-            try:
-                file = Path(path)
-                if file.stat().st_size > 64000:
-                    raise ValueError("Maximum skill size is 64 KB.")
-                name = file.parent.name if file.stem.lower() == "skill" else file.stem
-                if name in skills and QMessageBox.question(self, "Replace skill?", name) != QMessageBox.StandardButton.Yes:
-                    return
-                skills[name] = file.read_text(encoding="utf-8-sig")
-                self.workspace.save()
-            except (OSError, ValueError) as exc:
-                QMessageBox.warning(self, "Plugins", str(exc))
-        menu.addAction(self.glyph("plus"), "Import SKILL.md or text…", add)
-        menu.exec(self.plugins_button.mapToGlobal(QPoint(0, 40)))
-        menu.deleteLater()
+        if not self._busy():
+            if self.plugins_page is None:
+                self.plugins_page = PluginsPage(self)
+            self.show_page(self.plugins_page)
 
     def pick_files(self):
+        self.show_chat()
         paths, _ = QFileDialog.getOpenFileNames(self, "Attach files")
         if paths:
             self.composer.insertPlainText("\n" + "\n".join(chr(96) + p + chr(96) for p in paths))

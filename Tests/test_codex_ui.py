@@ -113,7 +113,7 @@ def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, mon
     monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
     window = ui.ChatWindow()
 
-    assert window.windowTitle() == "QN Codex"
+    assert window.windowTitle() == "Qwen Codex"
     assert not window.windowIcon().isNull()
     assert window.windowFlags() & Qt.WindowType.FramelessWindowHint
     assert not hasattr(window, "projects_list")
@@ -319,7 +319,7 @@ def test_navigation_recency_sections_and_work(tmp_path, monkeypatch):
 def test_repository_local_stage_commit_push(tmp_path, monkeypatch):
     import subprocess
     import time
-    from LocalControls import RepositoryDialog
+    from LocalControls import RepositoryPage
     from PySide6.QtCore import QProcess
     app = app_instance()
     store = Workspace(tmp_path / "LocalWorkspace")
@@ -340,7 +340,9 @@ def test_repository_local_stage_commit_push(tmp_path, monkeypatch):
     window.files.working_root = repo / "sub"
     window.files.working_root.mkdir()
     (repo / "sub" / "[test] a.txt").write_text("example")
-    dialog = RepositoryDialog(window)
+    window.repository()
+    dialog = window.repo_page
+    assert isinstance(dialog, RepositoryPage) and not dialog.isWindow()
     def wait():
         deadline = time.monotonic() + 15
         while dialog.proc.state() != QProcess.ProcessState.NotRunning:
@@ -356,7 +358,13 @@ def test_repository_local_stage_commit_push(tmp_path, monkeypatch):
     dialog.message.setText("first")
     dialog.commit()
     wait()
+    assert dialog.pending
+    dialog.accept_button.click()
+    wait()
     dialog.push()
+    wait()
+    assert dialog.pending
+    dialog.accept_button.click()
     wait()
     assert git("-C", str(remote), "show", "main:sub/[test] a.txt") == "example"
     window.close()
@@ -374,7 +382,7 @@ def test_section_actions_work_duration_and_header(tmp_path, monkeypatch):
     window.show()
     app.processEvents()
     assert window.status_label.isHidden()
-    assert window.composer.placeholderText() == "Work with QN Codex"
+    assert window.composer.placeholderText() == "Work with Qwen Codex"
     assert window.memory_button.text().startswith("Project memory")
     view = window.chats_list
     calls = []
@@ -396,6 +404,52 @@ def test_section_actions_work_duration_and_header(tmp_path, monkeypatch):
     assert reply.work.text() == "Worked for 1m 35s"
     assert not reply.work.isHidden()
     assert store.load_chat(window.chat["id"])["messages"][-1]["elapsed"] == 95
+    window.close()
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_integrated_pages_preserve_draft_and_local_plugins(tmp_path, monkeypatch):
+    app = app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    window.show()
+    window.composer.setPlainText("draft")
+    window._save_chat()
+    key = window.chat["id"]
+    window.repo_button.click()
+    assert window.pages.currentWidget() is window.repo_page
+    assert not window.repo_page.isWindow()
+    window.back_button.click()
+    assert window.pages.currentIndex() == 0
+    window.forward_button.click()
+    assert window.pages.currentWidget() is window.repo_page
+    window.repo_button.click()
+    assert window.pages.currentIndex() == 0 and window.composer.toPlainText() == "draft"
+    window.plugins_button.click()
+    panel = window.plugins_page
+    assert not panel.isWindow() and window.pages.currentWidget() is panel
+    window._load_chat(key)
+    assert window.pages.currentIndex() == 0
+    window.plugins_button.click()
+    skill = tmp_path / "Example.md"
+    skill.write_text("Check links")
+    monkeypatch.setattr(ui.QFileDialog, "getOpenFileName", lambda *args: (str(skill), ""))
+    panel.import_skill()
+    assert Workspace(store.root).state["skills"]["Example"] == "Check links"
+    panel.insert.click()
+    assert window.pages.currentIndex() == 0
+    assert "Check links" in window.composer.toPlainText()
+    window.plugins_button.click()
+    panel.remove.click()
+    panel.accept_button.click()
+    assert Workspace(store.root).state["skills"] == {} and skill.exists()
+    window.new_chat_button.click()
+    assert window.chat["id"] != key and window.pages.currentIndex() == 0
+    if window.repo_page.running():
+        window.repo_page.proc.waitForFinished(5000)
     window.close()
     window.deleteLater()
     app.processEvents()
