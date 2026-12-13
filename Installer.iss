@@ -1,4 +1,4 @@
-#define AppVersion "0.6.6"
+#define AppVersion "0.6.7"
 [Setup]
 AppId={{267C9A29-3A63-4CDA-A422-50EB480691BC}
 AppName=Qwen Codex
@@ -41,6 +41,7 @@ Name: "{group}\Qwen Codex"; Filename: "{app}\QwenCodex.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\Qwen Codex"; Filename: "{app}\QwenCodex.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [InstallDelete]
+Type: files; Name: "{app}\_internal\voice\tiny.bin"
 Type: files; Name: "{app}\_internal\icuuc.dll"
 Type: files; Name: "{app}\_internal\ucrtbase.dll"
 Type: files; Name: "{app}\QwenLocal.exe"
@@ -99,5 +100,5 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
   Result := MemoDirInfo + NewLine + NewLine + 'Chats, cloned repositories, memory, and versions: ' + ExpandConstant('{app}\LocalWorkspace') + NewLine +
-    'These files remain after uninstall. The model is qwencodex-deepseek:q5_k_m. Voice input is not included.';
+    'These files remain after uninstall. The model is qwencodex-deepseek:q5_k_m. Dictation uses Whisper Small locally on CPU.';
 end;

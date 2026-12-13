@@ -13,7 +13,7 @@ from datetime import datetime
 from Overlays import (FloatingDialog, CreateProject, MessageBox as QMessageBox,
                       FileDialog as QFileDialog, InputDialog as QInputDialog)
 from Navigation import Navigation
-from Voice import Dictation
+from Voice import Dictation, LANGUAGES
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
@@ -660,7 +660,7 @@ class AppSettingsDialog(FloatingDialog):
     }
 
     def __init__(self, settings: dict, projects_dir: Path, parent=None):
-        super().__init__("Settings", "sliders-horizontal", parent, (500, 390))
+        super().__init__("Settings", "sliders-horizontal", parent, (540, 495))
         self.setMinimumWidth(480)
         form = QFormLayout()
         self.theme_combo = QComboBox()
@@ -687,6 +687,17 @@ class AppSettingsDialog(FloatingDialog):
         font_index = min(range(self.font_combo.count()), key=lambda i: abs(self.font_combo.itemData(i) - current_size))
         self.font_combo.setCurrentIndex(font_index)
         form.addRow("Text size", self.font_combo)
+        self.voice_language = QComboBox()
+        for code, name in LANGUAGES.items():
+            self.voice_language.addItem(name, code)
+        self.voice_language.setCurrentIndex(max(0, self.voice_language.findData(settings.get("dictation_language", "es"))))
+        form.addRow("Dictation language", self.voice_language)
+        self.voice_cleanup = QCheckBox("Clean up spoken corrections and repeated phrases")
+        self.voice_cleanup.setChecked(settings.get("dictation_cleanup", True))
+        form.addRow(self.voice_cleanup)
+        self.voice_pause = QCheckBox("Insert after 3 seconds of silence without sending")
+        self.voice_pause.setChecked(settings.get("dictation_pause", True))
+        form.addRow(self.voice_pause)
         self.body_layout.addLayout(form)
 
         self.projects_path = QLineEdit(str(projects_dir))
@@ -733,6 +744,9 @@ class AppSettingsDialog(FloatingDialog):
             "accent_color": self.accent_combo.currentData(),
             "font_size_pt": float(self.font_combo.currentData()),
             "projects_path": self.projects_path.text(),
+            "dictation_language": self.voice_language.currentData(),
+            "dictation_cleanup": self.voice_cleanup.isChecked(),
+            "dictation_pause": self.voice_pause.isChecked(),
         }
 
 
@@ -1989,7 +2003,9 @@ class ChatWindow(Navigation, QMainWindow):
         self.voice = Dictation(self)
         self.voice.activeChanged.connect(self.recording)
         self.voice.ready.connect(self.transcript)
-        self.mic_button = self._icon_button("mic", "Dictate · Whisper Tiny (CPU)", self.voice.start)
+        self.mic_button = self._icon_button("mic", "Dictate · Whisper Small (CPU) · Right-click for language", self.voice.start)
+        self.mic_button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.mic_button.customContextMenuRequested.connect(self._dictation_menu)
         toolbar.addWidget(self.mic_button)
         self.send_button = QToolButton()
         self.send_button.setIcon(line_icon("arrow-up", "#171717"))
@@ -3986,6 +4002,20 @@ class ChatWindow(Navigation, QMainWindow):
         self._render_context()
         self._check_status()
 
+    def _dictation_menu(self, pos):
+        settings = self.workspace.state.setdefault("settings", {})
+        menu = QMenu(self)
+        for code, name in LANGUAGES.items():
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(settings.get("dictation_language", "es") == code)
+            action.setData(code)
+        chosen = menu.exec(self.mic_button.mapToGlobal(pos))
+        if chosen:
+            settings["dictation_language"] = chosen.data()
+            self.workspace.save()
+        menu.deleteLater()
+
     def open_settings(self):
         settings = self.workspace.state.setdefault("settings", {})
         dialog = AppSettingsDialog(settings, self.workspace.projects_dir, self)
@@ -4009,6 +4039,9 @@ class ChatWindow(Navigation, QMainWindow):
         settings.update(
             theme=values["theme"], accent_color=values["accent_color"],
             font_size_pt=values["font_size_pt"],
+            dictation_language=values["dictation_language"],
+            dictation_cleanup=values["dictation_cleanup"],
+            dictation_pause=values["dictation_pause"],
         )
         self.workspace.save()
         styles = self._load_styles(values["theme"], values["accent_color"], values["font_size_pt"])
