@@ -536,3 +536,77 @@ def test_activity_auto_expands_and_collapses_without_placeholder():
     assert widget.activity.isHidden() and not widget.browser.isHidden()
     widget.work.click()
     assert not widget.activity.isHidden()
+
+
+def test_project_tree_menu_drag_and_persistence(tmp_path, monkeypatch):
+    from PySide6.QtCore import QMimeData
+    from PySide6.QtTest import QTest
+    from Navigation import ROLE
+    app = app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    w = ui.ChatWindow()
+    w.resize(1280, 890)
+    w.show()
+    root = store.projects_dir / "Design"
+    repo = root / "nested"
+    repo.mkdir(parents=True)
+    store.state["project_sources"] = {"Design": [str(root)]}
+    store.add_project(repo)
+    outside = store.new_chat(str(store.projects_dir))
+    inside = store.new_chat(str(repo))
+    for chat, title in [(outside, "Outside"), (inside, "Inside")]:
+        chat.update(title=title, title_custom=True, messages=[dict(role="user", content=title)])
+        store.save_chat(chat)
+    w._refresh_navigation()
+    app.processEvents()
+    view = w.chats_list
+    def find(name):
+        return view.findItems(name, Qt.MatchFlag.MatchExactly)
+    def click(name):
+        pos = view.visualItemRect(find(name)[0]).center()
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+        app.processEvents()
+    before = w.chat["id"], w.files.working_root
+    monkeypatch.setattr(w, "choose_folder", lambda *args: (_ for _ in ()).throw(AssertionError("folder chooser")))
+    assert not find("Inside")
+    click("Design")
+    assert find("Inside")[0].data(ROLE+4) == str(root)
+    click("Design")
+    assert not find("Inside") and (w.chat["id"], w.files.working_root) == before
+    assert view.viewport().acceptDrops()
+    data = QMimeData()
+    data.setData(view.mime, outside["id"].encode())
+    class Drop:
+        def source(self): return view
+        def mimeData(self): return data
+        def position(self): return view.visualItemRect(find("Design")[0]).center().toPointF()
+        def setDropAction(self, action): assert action == Qt.DropAction.MoveAction
+        def accept(self): self.accepted = True
+    event = Drop()
+    view.dragMoveEvent(event)
+    assert view.target == str(root)
+    view.dropEvent(event)
+    assert event.accepted and len(find("Outside")) == 1
+    assert find("Outside")[0].data(ROLE+4) == str(root)
+    saved = store.load_chat(outside["id"])
+    assert saved["project"] == str(root) and saved["updated_at"] == outside["updated_at"]
+    assert saved["messages"] == outside["messages"]
+    click("Outside")
+    assert w.files.working_root == root
+    w.composer.setPlainText("draft")
+    from PySide6.QtCore import QTimer
+    def select_move():
+        menu = app.activePopupWidget()
+        menu.close()
+        submenu = next(a.menu() for a in menu.actions() if a.text() == "Move to project")
+        next(a for a in submenu.actions() if a.text() == "Remove from project").trigger()
+    QTimer.singleShot(30, select_move)
+    w.chat_menu(outside["id"], w.pos())
+    assert find("Outside")[0].data(ROLE+4) is None
+    assert store.load_chat(outside["id"])["draft"] == "draft"
+    assert str(root) in Workspace(store.root).state["expanded_projects"]
+    w.close()
+    w.deleteLater()
+    app.processEvents()

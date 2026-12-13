@@ -128,12 +128,12 @@ def test_inline_review_waits_keeps_external_grant_and_restores_saved_diff(tmp_pa
     messages = store.load_chat(chat_id)["messages"]
     assert messages[-1]["version_id"] == window.history.entries[-1]["id"]
     window._load_chat(chat_id)
-    buttons = [button for button in window.findChildren(ui.QPushButton) if button.text() == "View saved changes"]
-    assert len(buttons) == 1
-    buttons[0].click()
-    previews = window.findChildren(ui.DiffPreviewPanel)
-    assert any("-Old()" in panel.diff.toPlainText() and "+New()" in panel.diff.toPlainText() for panel in previews)
-    assert not any(panel.buttons.isEnabled() for panel in previews)
+    restored = next(p for p in window.findChildren(ui.DiffPreviewPanel) if p is not panel)
+    assert restored.toggle.text() == "View changes"
+    assert restored.body.isHidden() and not restored._diff_loaded
+    restored.toggle.click()
+    assert "-Old()" in restored.diff.toPlainText() and "+New()" in restored.diff.toPlainText()
+    assert not restored.buttons.isEnabled()
     window.close()
     app.processEvents()
 
@@ -195,4 +195,36 @@ def test_allowed_automatic_change_also_has_an_inline_diff(tmp_path, monkeypatch)
     assert panel is not None and not panel.isWindow()
     assert not panel.buttons.isEnabled() and "-Old()" in panel.diff.toPlainText()
     window.close()
+    app.processEvents()
+
+
+def test_changed_file_rows_and_counts(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    root = window.files.working_root
+    for i in range(10):
+        (root / f"test{i}.md").write_text("first\nOld\n")
+    plan = window.files.prepare_changes([dict(operation="replace_all", path=str(root), old_text="Old", new_text="New")])
+    message = window._add_message("assistant", "Edited")
+    panel = ui.DiffPreviewPanel(plan, message)
+    message.layout().addWidget(panel)
+    panel.applied(window, "test")
+    assert sum(not row.isHidden() for row in panel.rows) == 3
+    assert panel.more.text() == "Show 7 more files"
+    assert all(row.counts == (1, 1) for row in panel.rows)
+    assert panel.rows[0].relative == "test0.md"
+    assert panel.body.isHidden()
+    panel.more.click()
+    assert all(not row.isHidden() for row in panel.rows)
+    panel.rows[-1].click()
+    assert not panel.body.isHidden()
+    assert panel.file_selector.currentData() == root / "test9.md"
+    panel.toggle.click()
+    panel.more.click()
+    assert panel.body.isHidden() and panel.rows[-1].isHidden()
+    window.close()
+    window.deleteLater()
     app.processEvents()

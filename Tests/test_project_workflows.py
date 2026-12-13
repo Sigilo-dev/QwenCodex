@@ -401,7 +401,8 @@ def test_project_version_change_across_hidden_directories(window, monkeypatch, p
     monkeypatch.setattr(w.client, "chat", lambda *a, **kw: pytest.fail("Unnecessary inference"))
     run_prompt(window, prompt)
     assert "3 reemplazos" in w.current_message.text
-    assert str(config) in w.current_message.text and str(skill) in w.current_message.text
+    assert str(config) not in w.current_message.text
+    assert {row.path for row in w.current_message.preview.rows} == {config, skill}
     assert skill.read_bytes() == b"GPT-6.3 Astra, Astra 6.3\r\nGPT-6.2 Sol; Astra 6.20; Astra 6.2.1\r\n"
     assert config.read_bytes() == b'model = "gpt-6.3-astra"\r\n'
     run_prompt(window, prompt)

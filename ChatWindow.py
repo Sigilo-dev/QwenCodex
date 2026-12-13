@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 from ChangeHistory import ChangeHistory
 from ChatQueue import ChatQueue
 from PromptInput import process_input
-from FileOperations import (FileAccessError, FileOperations, PreparedChanges, deletion_requested,
+from FileOperations import (diff_counts, FileAccessError, FileOperations, PreparedChanges, deletion_requested,
                             is_link, parse_file_creation_intent, parse_prompt_paths)
 from GitHubClone import (
     GitHubCloneError,
@@ -836,6 +836,53 @@ class DiffHighlighter(QSyntaxHighlighter):
         self.setFormat(0, len(text), style)
 
 
+class MoreChanges(QPushButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        x = self.fontMetrics().horizontalAdvance(self.text()) + 21
+        line_icon("chevron-right" if self.isChecked() else "chevron-down").paint(
+            painter, x, (self.height()-16)//2, 16, 16)
+        painter.end()
+
+
+class ChangeRow(QPushButton):
+    def __init__(self, path, relative, counts):
+        super().__init__()
+        self.path, self.relative, self.counts = path, relative, counts
+        self.setToolTip(str(path))
+        self.setAccessibleName(relative)
+        self.setObjectName("changeRow")
+        self.setFixedHeight(43)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        rect = self.rect()
+        dark = self.palette().color(QPalette.ColorRole.Text).lightness() > 128
+        hover = self.underMouse() or self.hasFocus()
+        painter.fillRect(rect, QColor(("#292929" if hover else "#1c1c1c") if dark else
+                                      ("#ededed" if hover else "#fafafa")))
+        metrics = painter.fontMetrics()
+        right = rect.right()-14
+        for text, color in ((f"-{self.counts[1]}", "#ff554a"), (f"+{self.counts[0]}", "#26cc71" if dark else "#148342")):
+            width = metrics.horizontalAdvance(text)
+            painter.setPen(QColor(color))
+            painter.drawText(right-width, 0, width+1, rect.height(), Qt.AlignmentFlag.AlignVCenter, text)
+            right -= width+5
+        folder, _, name = self.relative.rpartition("/")
+        available = max(0, right-30)
+        name = metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, available)
+        prefix = metrics.elidedText(folder+"/" if folder else "", Qt.TextElideMode.ElideLeft,
+                                    max(0, available-metrics.horizontalAdvance(name)))
+        painter.setPen(QColor("#b2b2b2" if dark else "#666666"))
+        painter.drawText(14, 0, available, rect.height(), Qt.AlignmentFlag.AlignVCenter, prefix)
+        painter.setPen(QColor("#f5f5f5" if dark else "#222222"))
+        painter.drawText(14+metrics.horizontalAdvance(prefix), 0, available, rect.height(), Qt.AlignmentFlag.AlignVCenter, name)
+        painter.end()
+
+
 class DiffPreviewPanel(QFrame):
     accepted = Signal()
     rejected = Signal()
@@ -857,6 +904,7 @@ class DiffPreviewPanel(QFrame):
         self.header.addWidget(self.toggle, 1)
         layout.addLayout(self.header)
         self.diffs = diffs
+        self.load_diffs = None
         self.body = QWidget()
         layout.addWidget(self.body)
         layout = QVBoxLayout(self.body)
@@ -892,6 +940,13 @@ class DiffPreviewPanel(QFrame):
         self.highlighter = DiffHighlighter(self.diff.document())
         self._diff_loaded = False
         def show_diff():
+            if self.load_diffs:
+                try:
+                    diffs.update(self.load_diffs())
+                    self.load_diffs = None
+                except (OSError, RuntimeError, FileAccessError) as exc:
+                    self.diff.setPlainText(f"No pude abrir la copia guardada. {exc}")
+                    return
             selected = self.file_selector.currentData()
             sections = [f"### {path}\n{content or '(sin diferencias de texto)'}"
                         for path, content in diffs.items() if selected is None or path == selected]
@@ -915,40 +970,111 @@ class DiffPreviewPanel(QFrame):
         self.buttons.rejected.connect(self.rejected)
         layout.addWidget(self.buttons)
 
-    def applied(self, owner, version):
+    def applied(self, owner, version, counts=None, state="applied"):
         self.finish("View changes")
-        title = Path(next(iter(self.diffs))).name if len(self.diffs) == 1 else f"{len(self.diffs)} paths"
-        label = QLabel()
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        label.setText(label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideMiddle, 210))
-        label.setToolTip(title)
-        self.header.insertWidget(0, label)
-        plus = minus = 0
-        for diff in self.diffs.values():
-            for line in (diff or "").splitlines():
-                if line.startswith(("+++ ", "--- ")):
-                    continue
-                plus += line.startswith("+")
-                minus += line.startswith("-")
-        if plus or minus:
-            self.header.insertWidget(1, QLabel(f'<span style="color:#40be78">+{plus}</span>  <span style="color:#fa725e">−{minus}</span>'))
-        undo = QPushButton("Undo")
+        self.setObjectName("changeCard")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.layout().setContentsMargins(1, 1, 1, 1)
+        self.layout().setSpacing(0)
+        self.header.setContentsMargins(13, 12, 13, 12)
+        self.header.setSpacing(11)
+        self.header.setStretch(0, 0)
+        self.body.layout().setContentsMargins(12, 8, 12, 12)
+        self.toggle.setObjectName("viewChanges")
+        self.toggle.style().unpolish(self.toggle)
+        self.toggle.style().polish(self.toggle)
+        self.toggle.setIcon(QIcon())
+        self.toggle.setProperty("iconName", None)
+        self.toggle.setFixedHeight(34)
+        self.toggle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        badge = QLabel()
+        badge.setObjectName("changeBadge")
+        badge.setFixedSize(48, 48)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setPixmap(line_icon("file-diff").pixmap(23,23))
+        self.header.insertWidget(0, badge)
+        counts = counts or diff_counts(self.diffs)
+        self.counts = counts
+        plus = sum(pair[0] for pair in counts.values())
+        minus = sum(pair[1] for pair in counts.values())
+        title = next(iter(self.diffs)).name if len(self.diffs) == 1 else f"{len(self.diffs)} files"
+        summary = QVBoxLayout()
+        summary.setSpacing(0)
+        heading = QLabel()
+        heading.setObjectName("changeTitle")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        heading.setText(heading.fontMetrics().elidedText("Edited " + title, Qt.TextElideMode.ElideMiddle, 275))
+        heading.setToolTip(title)
+        heading.setMinimumWidth(0)
+        heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        summary.addWidget(heading)
+        summary.addWidget(QLabel(f'<span style="color:#26cc71">+{plus}</span>  <span style="color:#ff554a">-{minus}</span>'))
+        self.header.insertLayout(1, summary, 1)
+        undo = self.undo_button = QPushButton("Undo" if state == "applied" else state.capitalize())
+        undo.setEnabled(state == "applied")
+        undo.setObjectName("cardUndo")
+        undo.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         undo.setIcon(line_icon("undo-2"))
+        self.rows = []
+        if len(self.diffs) > 1:
+            root = owner.files.working_root
+            paths = sorted(self.diffs, key=lambda path: str(path).casefold())
+            if not root or not all(path.is_relative_to(root) for path in paths):
+                try:
+                    root = Path(os.path.commonpath(paths))
+                except ValueError:
+                    root = None
+            for i, path in enumerate(paths):
+                relative = (path.relative_to(root) if root else path).as_posix()
+                row = ChangeRow(path, relative, counts.get(str(path), (0, 0)))
+                row.clicked.connect(lambda _, p=path: self.open_file(p))
+                self.layout().insertWidget(i+1, row)
+                row.setVisible(i < 3)
+                self.rows.append(row)
+            if len(paths) > 3:
+                more = self.more = MoreChanges()
+                more.setObjectName("moreFiles")
+                more.setFixedHeight(42)
+                more.setCheckable(True)
+                def show_more(expanded):
+                    for row in self.rows[3:]:
+                        row.setVisible(expanded)
+                    more.setText("Show fewer files" if expanded else f"Show {len(paths)-3} more files")
+                    self._update_size()
+                more.toggled.connect(show_more)
+                self.layout().insertWidget(len(paths)+1, more)
+                show_more(False)
+        if self.parentWidget():
+            parent = self.parentWidget()
+            parent.layout().removeWidget(self)
+            parent.layout().insertWidget(parent.layout().count()-1, self)
         def restore():
             if owner._busy():
                 return
             if (owner.history._last() or {}).get("id") == version and owner.history.can_undo:
                 owner.undo_last()
+                if not any(e["id"] == version and e["state"] == "applied" for e in owner.history.entries):
+                    undo.setText("Undone")
+                    undo.setEnabled(False)
             else:
                 owner.show_versions()
         undo.clicked.connect(restore)
         self.header.insertWidget(self.header.count()-1, undo)
         self._update_size()
 
+    def open_file(self, path):
+        self.file_selector.setCurrentIndex(list(self.diffs).index(path)+1)
+        self.toggle.setChecked(True)
+
     def _toggle_body(self, expanded):
         self.body.setVisible(expanded)
         if expanded and not self._diff_loaded:
             self._show_diff()
+        if self.objectName() == "changeCard":
+            self.toggle.setText("Hide changes" if expanded else "View changes")
+            self._update_size()
+            return
         icon = "chevron-down" if expanded else "chevron-right"
         self.toggle.setProperty("iconName", icon)
         self.toggle.setIcon(line_icon(icon))
@@ -2413,6 +2539,9 @@ class ChatWindow(Navigation, QMainWindow):
                     entry = next((entry for entry in self.history.entries if entry["id"] == version_id), None)
                     if entry:
                         widget.version_id = version_id
+                        if "directory" not in entry and entry.get("after"):
+                            self._saved_card(widget, entry)
+                            continue
                         button = QPushButton("View saved changes", widget)
                         button.clicked.connect(lambda _checked=False, w=widget, e=entry, b=button: self._show_saved_changes(w, e, b))
                         widget.layout().addWidget(button)
@@ -2684,6 +2813,13 @@ class ChatWindow(Navigation, QMainWindow):
             styles += f"QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}\n"
             styles += f"QLineEdit, QPlainTextEdit {{ selection-background-color: {accent}; }}\n"
         if theme == "light":
+            styles += """
+                #changeCard { background: #f6f6f6; border-color: #dddddd; }
+                #changeCard QLabel#changeTitle { color:#222222; }
+                #changeCard QLabel#changeBadge { background:#e3e3e3; }
+                #changeCard QPushButton#viewChanges { background:#eeeeee; color:#222222; border-color:#cccccc; }
+                #changeCard QPushButton#cardUndo:hover, #changeCard QPushButton#moreFiles:hover { background:#ddd; }
+            """
             styles += "QFrame#floatingDialogSurface { background: #ffffff; } QPlainTextEdit { color: #202020; }\n"
         return styles
 
@@ -2790,6 +2926,8 @@ class ChatWindow(Navigation, QMainWindow):
             self.workspace.state["collapsed_sections"] = sorted(self.folded)
             self.search.clear()
             self.archive_mode = False
+            self.open_projects.add(str(dialog.paths[0]))
+            self.save_expansion()
             self.choose_folder(str(dialog.paths[0]))
 
     def choose_folder(self, value=None):
@@ -3253,6 +3391,11 @@ class ChatWindow(Navigation, QMainWindow):
             project = plan.ready[0]
             self.files.working_root = project
             self.chat["project"] = str(project)
+            self.chat.pop("outside_project", None)
+            group = self.project_for(self.chat, self.project_groups())
+            if group:
+                self.open_projects.add(group)
+                self.save_expansion()
             self.project_granted = project.is_relative_to(self.workspace.projects_dir)
             self._show_working_folder()
         self._refresh_navigation()
@@ -3351,7 +3494,8 @@ class ChatWindow(Navigation, QMainWindow):
             if self._omitted_delete:
                 self._advance_checkout = True
                 return
-            self._add_message("assistant", f'✓ Paso {run["index"]}/{len(run["steps"])} verificado · {run["steps"][run["index"]-1][:160]}')
+            if len(run["steps"]) > 1:
+                self._add_message("assistant", f'✓ Paso {run["index"]}/{len(run["steps"])} verificado')
             self._remember("")
             self._advance_checkout = True
 
@@ -3601,6 +3745,31 @@ class ChatWindow(Navigation, QMainWindow):
         self.change_worker.start()
         self._set_processing(True)
 
+    def _saved_card(self, widget, entry):
+        def load():
+            if any(value.get("sha256") and not value.get("backup") for value in entry["after"]):
+                raise FileAccessError("Esta versión no tiene copia posterior.")
+            before = {Path(item["path"]): self.history._backup_bytes(item) for item in entry["before"]}
+            after = {Path(item["path"]): self.history._backup_bytes(item) for item in entry["after"]}
+            return self.files._make_diffs(before, after)
+        counts = entry.get("line_counts")
+        try:
+            diffs = {Path(path): "" for path in counts} if counts else load()
+        except (OSError, RuntimeError, FileAccessError) as exc:
+            widget.layout().addWidget(QLabel(f"No pude recuperar los cambios. {exc}"))
+            return
+        if len(diffs) > 1:
+            # Older messages included the absolute paths inline. Preserve the stored transcript.
+            lines = {f"- {chr(96)}{path}{chr(96)}" for path in diffs}
+            if lines.issubset(widget.text.splitlines()):
+                compact = "\n".join(line for line in widget.text.splitlines() if line not in lines)
+                widget.browser.set_message(re.sub(r"\n{3,}", "\n\n", compact).strip())
+        panel = DiffPreviewPanel(PreparedChanges({}, {}, {}, diffs, entry["label"]), widget)
+        widget.preview = panel
+        if counts:
+            panel.load_diffs = load
+        panel.applied(self, entry["id"], counts, entry["state"])
+
     def _show_saved_changes(self, message, entry, button):
         try:
             if "directory" in entry:
@@ -3646,11 +3815,11 @@ class ChatWindow(Navigation, QMainWindow):
             action = "Eliminé" if not Path(path).exists() else "Actualicé" if existed else "Creé"
             self._set_final(f"{action} `{path}`. Puedes deshacer el cambio desde Versions.")
         else:
-            self._set_final(f"**Apliqué cambios en {len(applied)} rutas.**\n\n{names}\n\nPuedes deshacerlos desde Versions.")
+            self._set_final(f"Actualicé y verifiqué **{len(applied)} archivos**. Guardé la versión anterior en Versions.")
         if report.get("project_replacement"):
             self._set_final(f"**{report['project_replacement']}**\n\n"
                             f"Verifiqué {report['replacements']} reemplazos en {len(applied)} archivos "
-                            f"de {report['scanned']} revisados.\n\n{names}\n\n"
+                            f"de {report['scanned']} revisados.\n\n"
                             "Los cambios son locales. Puedes deshacerlos desde Versions.")
         if "renamed" in report:
             total = report["total"]

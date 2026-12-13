@@ -243,6 +243,19 @@ def parse_prompt_paths(text: str) -> list[str]:
                 found.append(chosen)
     return found
 
+def diff_counts(diffs):
+    counts = {}
+    for path, diff in diffs.items():
+        plus = minus = 0
+        for index, line in enumerate((diff or "").splitlines()):
+            if index < 2 and line.startswith(("+++ ", "--- ")):
+                continue
+            plus += line.startswith("+")
+            minus += line.startswith("-")
+        counts[str(path)] = (plus, minus)
+    return counts
+
+
 class FileOperations:
     def __init__(self, protected_roots=()):
         self.working_root: Path | None = None
@@ -1254,6 +1267,7 @@ class FileOperations:
                 if not self._matches_file_state(path, expected):
                     raise FileAccessError(f"Applied file type or content failed verification: {path}")
             entry["validation"] = plan.validation or {"syntax_passed": [], "types": "not run", "tests": "not run", "behavior": "not verified"}
+            entry["line_counts"] = diff_counts(plan.diffs)
             history.commit(entry)
         except Exception:
             if mutated:

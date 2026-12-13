@@ -258,3 +258,16 @@ QFrame#modalShade { background:rgba(0,0,0,42); border:0; }
 #floatingDialogSurface QFileDialog QComboBox { background:#343434; border:1px solid #424242; border-radius:9px; }
 #assistantMessage #taskActivity { color:#999; font-size:12.5pt; padding:6px 4px; background:transparent; }
 #assistantMessage QPlainTextEdit#workNotes { color:#b7b7b7; background:transparent; border:0; padding:0; font-family:"Segoe UI"; font-size:12pt; }
+
+#changeCard { background:#222222; border:1px solid #383838; border-radius:12px; }
+#changeCard QLabel { background:transparent; font-size:11.5pt; }
+#changeCard QLabel#changeBadge { background:#151515; border-radius:11px; }
+#changeCard QLabel#changeTitle { color:#f4f4f4; font-weight:600; font-size:12.5pt; }
+#changeCard QPushButton { font-size:11.5pt; }
+#changeCard QPushButton#changeRow, #changeCard QPushButton#moreFiles {
+    background:transparent; border:0; padding:0 13px; text-align:left; font-size:12.5pt;
+}
+#changeCard QPushButton#viewChanges { background:#292929; color:#f1f1f1; border:1px solid #3c3c3c; border-radius:11px; padding:0 11px; }
+#changeCard QPushButton#cardUndo { background:transparent; border:0; padding:6px 9px; }
+#changeCard QPushButton#viewChanges:hover, #changeCard QPushButton#cardUndo:hover,
+#changeCard QPushButton#moreFiles:hover { background:#343434; }

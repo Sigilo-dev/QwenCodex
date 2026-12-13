@@ -88,6 +88,9 @@ class Workspace:
         value = str(path.resolve())
         if value not in self.state.setdefault("projects", []):
             self.state["projects"].append(value)
+        hidden = self.state.get("hidden_projects", [])
+        if value in hidden:
+            hidden.remove(value)
         self.state["last_project"] = value
         self.save()
 
@@ -159,7 +162,7 @@ class Workspace:
         for path in self.chats_dir.glob("*.json"):
             try:
                 chat = self.read_json(path, {})
-                result.append({key: chat.get(key, "") for key in ("id", "title", "project", "updated_at", "pinned", "archived")})
+                result.append({key: chat.get(key, "") for key in ("id", "title", "project", "updated_at", "pinned", "archived", "outside_project")})
             except RuntimeError:
                 continue  # A damaged chat remains on disk; other chats remain available.
         return sorted(result, key=lambda chat: chat["updated_at"], reverse=True)
