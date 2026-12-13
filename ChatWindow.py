@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, quote
 
 from PySide6.QtCore import QPointF, QRectF, QThread, Qt, QEvent, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QAction, QColor, QCloseEvent, QFontDatabase, QFontMetrics, QIcon, QKeyEvent, QKeySequence, QPainter,
+    QAction, QDesktopServices, QColor, QCloseEvent, QFontDatabase, QFontMetrics, QIcon, QKeyEvent, QKeySequence, QPainter,
     QPen, QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
     QTextLayout, QTextOption, QPalette,
 )
@@ -81,7 +81,7 @@ TASK_RESPONSE_SCHEMA = {
         "kind": {"type": "string", "enum": ["reply", "proposal", "inspect"]},
         "requests": {"type": "array", "maxItems": 6, "items": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
             "action": {"type": "string", "enum": ["search", "read_symbol", "read_section", "stat", "list_directory"]}, "query": {"type": "string"}, "path": {"type": "string"}, "symbol": {"type": "string"}, "line": {"type": "integer", "minimum": 1}}}},
-        "message": {"type": "string", "maxLength": 600},
+        "message": {"type": "string", "maxLength": 8192},
         "changes": {"type": "array", "maxItems": 100, "items": {
             "type": "object", "additionalProperties": False, "required": ["operation", "path"],
             "properties": {
@@ -903,6 +903,37 @@ class DiffPreviewPanel(QFrame):
         self._update_size()
 
 
+def describe_file(path):
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return f"Comprobé `{path}`. El archivo no existe en esa ruta."
+    if not path.is_file():
+        return f"Comprobé `{path}`. Es una carpeta u otro destino distinto de un archivo."
+    return f"Encontré el archivo en `{path}` ({size:,} bytes)."
+
+
+def naming_question(prompt, previous):
+    if re.search(r"(?i)\b(?:archivos?|carpeta|proyecto|repositorio|funci[oó]n|c[oó]digo|renombr\w*|edita\w*|modifica\w*|guarda\w*|clona\w*|crea\w*|script|html|files?|rename|folder|project|code)\b|[\\/]", prompt):
+        return False
+    names = r"(?i)\b(?:nombres?|naming|names?)\b"
+    if re.search(names, prompt):
+        return bool(re.search(r"(?i)\b(?:dame|ideas?|sugiere\w*|propon\w*|prueba|poner|recomienda\w*|suggest|brainstorm|naming)\b", prompt))
+    return bool(re.match(r"(?i)^\s*(?:dame|otros?|m[aá]s|en orden|ahora|no me gustaron)\b", prompt)
+                and any(re.search(names, m["content"]) for m in previous[-6:] if m["role"] == "user"))
+
+
+def verified_summary(files, changes):
+    lines = []
+    for item in changes:
+        path = files.require_task_scope(item["path"])
+        if not files.creation_verified(item):
+            raise FileAccessError(f"El destino cambió al verificarlo: {path}")
+        detail = "carpeta existente" if item["operation"] == "mkdir" else "archivo con contenido idéntico"
+        lines.append(f"- `{path}` · {detail}")
+    return "Comprobé en disco los siguientes destinos. No hice cambios.\n\n" + "\n".join(lines)
+
+
 class ProjectTaskWorker(QThread):
     text_chunk = Signal(str)
     thinking_chunk = Signal(str)
@@ -926,6 +957,7 @@ class ProjectTaskWorker(QThread):
         self.read_only = False
         self.after_clone = False
         self.compact_documents = False
+        self.deliveries = None
         self.model_limit = 0
 
     def run(self):
@@ -935,6 +967,37 @@ class ProjectTaskWorker(QThread):
             if not self.read_only and not literal_creation:
                 from Documents import page_target, generate_page
                 from ProjectRename import requested_brand, prepare_rename
+                if not self.after_clone and not self.ledger:
+                    from Documents import follow_up
+                    action, target, original = follow_up(self.prompt, self.previous, self.deliveries,
+                                                         self.files.working_root, self.requested_paths)
+                    if action:
+                        target = self.files.require_task_scope(target)
+                        if action != "retry" or target.exists():
+                            message = describe_file(target)
+                            if action == "unconfirmed":
+                                message += " No tengo una entrega verificada para este chat. Indica el nombre exacto para abrirlo."
+                            if action == "retry" and target.is_file():
+                                message += " No lo sobrescribí. Puedes pedirme una copia con otro nombre."
+                            self.completed.emit(dict(kind="reply", message=message, changes=[],
+                                _open_html=str(target) if action == "open" and target.is_file() else ""))
+                            return
+                        self.prompt = original
+                        self.requested_paths = [str(target)]
+                    if not self.requested_paths and naming_question(self.prompt, self.previous):
+                        self.progress.emit("Preparando sugerencias…")
+                        messages = [dict(role="system", content="Answer in the user's language. Give creative suggestions directly, respecting the requested count and previous feedback. No tools. Return JSON with only message."),
+                                    *self.previous, dict(role="user", content=self.prompt)]
+                        result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit,
+                            schema={"type":"object","properties":{"message":{"type":"string"}},
+                                    "required":["message"],"additionalProperties":False},
+                            on_progress=self.progress.emit,
+                            direct=not re.search(r"(?i)\b(?:razona\w*|piensa\w*|analiza\w*|think)\b", self.prompt))
+                        if not isinstance(result.get("message"), str) or not result["message"].strip():
+                            raise FileAccessError("El modelo no devolvió sugerencias.")
+                        self.diagnostic.emit(dict(result.get("_ollama", {}), code="complete"))
+                        self.completed.emit(dict(kind="reply", message=result["message"], changes=[]))
+                        return
                 brand = requested_brand(self.prompt)
                 if brand and len(self.requested_paths) <= 1:
                     root = Path(self.requested_paths[0]) if self.requested_paths else self.files.working_root
@@ -1180,7 +1243,7 @@ class ProjectTaskWorker(QThread):
                         and all(item.get("operation") in {"mkdir", "create"} for item in result["changes"])):
                     pending = [item for item in result["changes"] if not self.files.creation_verified(item)]
                     if not pending:
-                        result.update(kind="reply", message="✓ Ya existe lo solicitado. No se sobrescribió nada.",
+                        result.update(kind="reply", message=verified_summary(self.files, result["changes"]),
                                       changes=[], _creation_verified=True)
                         self.completed.emit(result)
                         return
@@ -1208,7 +1271,7 @@ class ProjectTaskWorker(QThread):
                 if batches:
                     result["changes"], result["_remaining_batches"] = batches[0], batches[1:]
                 elif changes and all(c.get("operation") == "mkdir" for c in changes):
-                    result.update(kind="reply", message="Already created.", changes=[], _creation_verified=True)
+                    result.update(kind="reply", message=verified_summary(self.files, changes), changes=[], _creation_verified=True)
                     self.completed.emit(result)
                     return
                 try:
@@ -2628,6 +2691,15 @@ class ChatWindow(QMainWindow):
         self.worker = ProjectTaskWorker(self.client, self.files, prompt, paths, prior,
                                         self.model, self.context_tokens,
                                         self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
+        versions = {entry["id"]: entry for entry in self.history.entries}
+        self.worker.deliveries = {}
+        user_index = 0
+        for msg in self.conversation:
+            if msg["role"] == "user":
+                user_index += 1
+            entry = versions.get(msg.get("version_id"))
+            if entry and (path := entry.get("validation", {}).get("document")):
+                self.worker.deliveries[user_index] = path
         self.worker.after_clone = bool(checkouts)
         self.worker.compact_documents = self._inference_profile()[1]
         self.worker.model_limit = self.model_limit
@@ -3099,6 +3171,16 @@ class ChatWindow(QMainWindow):
                 self._apply_proposal(plan, ledger)
             self._remember(response or "Change proposal prepared.")
         else:
+            if result.get("_open_html"):
+                try:
+                    path = self.files.require_task_scope(result["_open_html"])
+                    response = describe_file(path)
+                    if path.is_file() and path.suffix.lower() == ".html":
+                        opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+                        response += (" Pedí a Windows que lo abra con la aplicación predeterminada."
+                                     if opened else " Windows no pudo abrirlo. Puedes usar el enlace de arriba.")
+                except (OSError, FileAccessError) as exc:
+                    response = f"No pude abrir el archivo: {exc}"
             self._set_final(response or "I did not receive a response.")
             self._remember(response or "Empty response.")
             if result.get("_preserved"):
@@ -3201,6 +3283,9 @@ class ChatWindow(QMainWindow):
                 self.current_message.preview.finish(f"Changes applied · {len(applied)} paths")
         report = (self.history._last() or {}).get("validation", {})
         self._set_final(f"**Changes applied**\n\n- {len(applied)} paths affected; {report.get('replacements', 0)} {report.get('count_kind', 'literal matches')} updated.\n- Syntax: {len(report.get('syntax_passed', []))} files passed.\n- Types and project tests: not run (execution policy). Behavior not verified.\n- Backups saved; Edit → Undo recovers the logical operation.\n\n{names}")
+        if len(applied) == 1 and Path(applied[0]).is_dir():
+            self._set_final(f"Comprobé la carpeta `{applied[0]}`. Esta operación afectó a la carpeta. "
+                            "No he verificado ningún archivo dentro de ella.")
         if "renamed" in report:
             total = report["total"]
             done = report["renamed"] + report["already"]
@@ -3214,7 +3299,7 @@ class ChatWindow(QMainWindow):
                 detail += "\n\nPendientes por conflicto: " + ", ".join(report["skipped"][:15])
             self._set_final(detail)
         if report.get("document"):
-            self._set_final(f"✓ HTML validado. Archivo guardado y verificado en {report['document']}.")
+            self._set_final(f"Guardé el HTML y validé su estructura en `{report['document']}`. Puedes pedirme que lo abra.")
         if report.get("reference_review"):
             self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")

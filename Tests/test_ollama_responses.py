@@ -341,3 +341,18 @@ def test_thinking_rejection_falls_back_before_generating():
     client.on_thinking = lambda text: pytest.fail("No thinking output was expected.")
     assert client.chat([], "local", 8192)["message"] == "OK"
     assert calls == [True, False]
+
+
+def test_stalled_thinking_retries_once_without_thinking():
+    client = client_with('{"message":"OK"}')
+    original = client.opener.open
+    calls = []
+    def opened(request, timeout):
+        calls.append(json.loads(request.data)["think"])
+        if len(calls) == 1:
+            return Response([{"message": {"thinking": "repeat this sentence again " * 30}}])
+        return original(request, timeout)
+    client.opener.open = opened
+    client.on_thinking = lambda text: None
+    assert client.chat([], "local", 8192)["message"] == "OK"
+    assert calls == [True, False]

@@ -165,3 +165,52 @@ def test_workspace_rename_keeps_framework_exports_and_package_references(tmp_pat
     assert 'bend-photo@^' in registry.read_text()
     assert '// import("alpha")' in registry.read_text() and 'brandLabel = "alpha"' in registry.read_text()
     assert requested_brand("Renombra todas las funciones con prefijo bend-photo sin romper referencias.") == "bend-photo"
+
+
+def test_calendar_followup(window, monkeypatch, tmp_path):
+    _, w = window
+    desktop = tmp_path / "desktop"
+    desktop.mkdir()
+    monkeypatch.setattr(Documents.QStandardPaths, "writableLocation", lambda _: str(desktop))
+    calls, opened = [], []
+    html = "<html><head><style>p{color:red}</style></head><body><p>Calendario</p></body></html>"
+    def chat(messages, *args, document, **kwargs):
+        assert document and "calendario" in messages[-1]["content"]
+        calls.append(1)
+        return dict(content=html, _ollama={})
+    monkeypatch.setattr(w.client, "chat", chat)
+    monkeypatch.setattr(ui.QDesktopServices, "openUrl", lambda url: opened.append(Path(url.toLocalFile())) or True)
+    target = desktop / "calendario.html"
+    target.write_text("keep")
+    run_prompt(window, "Crea enmi escritorio una web que sea un calendario")
+    assert target.read_text() == "keep"
+    actual = desktop / "calendario-2.html"
+    assert actual.read_text() == html
+    run_prompt(window, "NO VEO EL .HTML EN MI ESCRITORIO")
+    assert str(actual) in w.conversation[-1]["content"]
+    run_prompt(window, "Donde esta el arcihivo html abrelo para verlo")
+    assert opened == [actual]
+    actual.unlink()
+    run_prompt(window, "Ábrelo")
+    assert "no existe" in w.conversation[-1]["content"] and opened == [actual]
+    run_prompt(window, "No exisste ya lo comprobe hazlo")
+    assert actual.read_text() == html and len(calls) == 2
+
+
+def test_naming_no_repository(window, monkeypatch):
+    _, w = window
+    monkeypatch.setattr(w.files, "build_context", lambda *a: pytest.fail("unexpected retrieval"))
+    def chat(messages, *args, direct, **kw):
+        assert direct
+        return dict(message="Nombre " * 100 + "Final")
+    monkeypatch.setattr(w.client, "chat", chat)
+    for prompt in ["Dame nombres cortos", "Dame 20 en orden", "prueba con nombres de artistas"]:
+        run_prompt(window, prompt)
+        assert w.conversation[-1]["content"].endswith("Final")
+
+
+def test_folder_is_not_file(tmp_path):
+    folder = tmp_path / "page.html"
+    folder.mkdir()
+    assert "carpeta" in ui.describe_file(folder)
+    assert "no existe" in ui.describe_file(tmp_path / "missing.html")

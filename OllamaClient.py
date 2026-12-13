@@ -13,6 +13,17 @@ from PySide6.QtCore import QThread, Signal
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
+class _RepeatedThinking(Exception):
+    pass
+
+
+def repeated_thinking(text):
+    # Three identical long spans, even when the stream splits a sentence.
+    words = " ".join(text.casefold().split())
+    return any(words[-size:] * 3 == words[-3 * size:]
+               for size in range(80, min(len(words) // 3, 1200) + 1))
+
+
 def expanded_context(current, model_limit=0):
     ceiling = min(model_limit or 32768, 32768)
     return max(current, min(ceiling, max(16384, current * 2)))
@@ -119,7 +130,7 @@ class OllamaClient:
         on_text: Callable[[str], None] | None = None,
         schema: dict | None = None,
         on_progress: Callable[[str], None] | None = None,
-        *, document=False,
+        *, document=False, direct=False,
     ) -> dict:
         self.cancelled.clear()
         body = {
@@ -127,7 +138,7 @@ class OllamaClient:
             "messages": messages,
             "stream": True,
             "format": schema or "json",
-            "think": self.on_thinking is not None and model not in self._thinking_unavailable,
+            "think": not direct and self.on_thinking is not None and model not in self._thinking_unavailable,
             "options": {
                 "temperature": 0.15,
                 "num_ctx": num_ctx,
@@ -145,6 +156,12 @@ class OllamaClient:
             mtp = "requested" if "draft_num_predict" in body["options"] else "fallback" if self.mtp_enabled else "off"
             try:
                 return self._collect_chat(body, on_text, on_progress, document, mtp)
+            except _RepeatedThinking:
+                if self.cancelled.is_set():
+                    raise OllamaError("Solicitud detenida por el usuario.")
+                body["think"] = False
+                if on_progress:
+                    on_progress("Detecté razonamiento repetitivo. Reintentando una vez sin razonamiento adicional…")
             except _OptionRejected as exc:
                 if self.cancelled.is_set():
                     raise OllamaError("Solicitud detenida por el usuario.")
@@ -177,6 +194,8 @@ class OllamaClient:
         next_thinking_update = 0.0
         thinking_batch = []
         thinking_chars = 0
+        recent_thought = ""
+        next_check = 512
 
         def flush_thinking():
             if body["think"] and thinking_batch and self.on_thinking:
@@ -231,6 +250,12 @@ class OllamaClient:
                     thinking = message.get("thinking")
                     if body["think"] and isinstance(thinking, str) and thinking:
                         thinking_chars += len(thinking)
+                        if not pieces:
+                            recent_thought = (recent_thought + thinking)[-4096:]
+                            if thinking_chars >= next_check:
+                                next_check = thinking_chars + 64
+                                if repeated_thinking(recent_thought):
+                                    raise _RepeatedThinking
                         thinking_batch.append(thinking)
                         now = time.monotonic()
                         if now >= next_thinking_update:

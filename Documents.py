@@ -122,8 +122,8 @@ class PageMarkup(HTMLParser):
                     break
 
 
-def page_target(prompt, root, paths):
-    if (not re.search(r"(?i)\b(?:html|landing page|p[aá]gina web)\b", prompt)
+def page_target(prompt, root, paths, *, unique=True):
+    if (not re.search(r"(?i)\b(?:html|landing page|p[aá]gina web|(?:una|la|mi|un sitio) web)\b", prompt)
             or not re.search(r"(?i)\b(?:crea\w*|create|genera\w*|haz\w*|deja\w*|diseña\w*|build|make|write|prepara\w*)\b", prompt)
             or re.search(r"(?i)\b(?:sin crear|no (?:crees|generes)|don't|do not|edita\w*|modifica\w*|varios archivos|separados|multiple files)\b", prompt)):
         return None
@@ -154,10 +154,10 @@ def page_target(prompt, root, paths):
         return Path(root) / names[0]
     title = re.search(r"""["“'«]([^"”'»\n]{1,60})["”'»]""", prompt)
     slug = re.sub(r"[^\w-]+", "-", title[1].lower()).strip("-") if title else ""
-    stem = slug or "index"
+    stem = slug or ("calendario" if re.search(r"(?i)\b(?:calendario|calendar)\b", prompt) else "index")
     target = Path(root) / (stem + ".html")
     i = 1
-    while target.exists():
+    while unique and target.exists():
         i += 1
         target = Path(root) / f"{stem}-{i}.html"
     return target
@@ -428,3 +428,60 @@ def generate_page(worker, target):
         raise FileAccessError("Cancelado.")
     worker.diagnostic.emit(dict(metadata, code="complete"))
     return dict(operation="create", path=str(target), new_text=html)
+
+
+def follow_up(prompt, previous, deliveries, root, paths):
+    """Resolve a short file question from user intent or a verified version, never model prose."""
+    from FileOperations import parse_prompt_paths
+    if len(paths) > 1 or len(prompt) > 260 or re.search(
+            r"(?i)\b(?:modifica\w*|borra\w*|elimina\w*|edita\w*|copia\w*|mueve|crea\w*|genera\w*|renombra\w*)\b", prompt):
+        return None, None, None
+    if re.search(r"(?i)\b(?:no|sin)\s+(?:lo |la )?(?:abr\w*|haz\w*|open)\b", prompt):
+        return None, None, None
+    opening = re.search(r"(?i)\b(?:[aá]bre(?:lo|la)?|abrir|open)\b", prompt)
+    retry = re.search(r"(?i)\b(?:hazlo|hazla|vuelve a hacerlo|int[eé]ntalo de nuevo)\b", prompt)
+    check = re.search(r"(?i)\b(?:d[oó]nde|exis+t[ea]|comprueba|verifica|no veo|no encuentro|where|exists?)\b", prompt)
+    if retry and not re.fullmatch(r"(?i)[¡¿\s]*(?:hazlo|hazla|vuelve a hacerlo|int[eé]ntalo de nuevo)[.!?\s]*", prompt) and not re.search(
+            r"(?i)\b(?:no exis+te|no lo veo|no la veo|no veo|falta|no encuentro)\b", prompt):
+        retry = None
+    if not (opening or check or retry):
+        return None, None, None
+    names = re.findall(r"(?i)(?<![\w.-])([\w-][\w.-]*\.[a-z0-9]{1,10})\b", prompt)
+    if len(names) > 1 or re.search(r"(?i)\b(?:carpeta|directorio|folder|función|variable|repositorio)\b", prompt):
+        return None, None, None
+    if paths or names:
+        if paths:
+            target = Path(paths[0])
+        elif re.search(r"(?i)\b(?:desktop|escritorio)\b", prompt):
+            desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+            if not desktop:
+                raise FileAccessError("Windows no indicó la carpeta de escritorio.")
+            target = Path(desktop) / names[0]
+        elif deliveries and Path(latest := deliveries[max(deliveries)]).name.casefold() == names[0].casefold():
+            target = Path(latest)
+        elif "/" not in prompt and "\\" not in prompt and root:
+            target = Path(root) / names[0]
+        else:
+            return None, None, None
+        if not target.suffix or (opening and target.suffix.lower() != ".html"):
+            return None, None, None
+        return "open" if opening else "check", target, None
+    if not (retry or re.search(r"(?i)\b(?:html|web|página|archivo|calendario|[aá]brelo|[aá]brela|no lo veo|no la veo|d[oó]nde est[aá]|exis+te)\b", prompt)):
+        return None, None, None
+    users = [item["content"] for item in previous if item["role"] == "user"]
+    delivered = None
+    for index, original in reversed(list(enumerate(users, 1))):
+        delivered = delivered or (deliveries or {}).get(index)
+        if not re.search(r"(?i)\b(?:html|web|landing page)\b", original):
+            if not re.search(r"(?i)\b(?:hazlo|hazla|exis+te|[aá]brelo|[aá]brela|d[oó]nde|no veo)\b", original):
+                break
+            continue
+        candidate = page_target(original, root, parse_prompt_paths(original), unique=False)
+        if candidate is None:
+            continue
+        target = Path(delivered) if delivered else candidate
+        if opening and not delivered and not re.search(r"(?i)\b[\w.-]+\.html\b", original):
+            # A guessed default filename could belong to another application.
+            return "unconfirmed", target, None
+        return ("retry" if retry else "open" if opening else "check"), target, original
+    return None, None, None
