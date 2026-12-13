@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, quote
 
 from PySide6.QtCore import QPointF, QRectF, QThread, Qt, QEvent, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QAction, QDesktopServices, QColor, QCloseEvent, QFontDatabase, QFontMetrics, QIcon, QKeyEvent, QKeySequence, QPainter,
+    QAction, QDesktopServices, QColor, QCloseEvent, QFont, QFontDatabase, QFontMetrics, QIcon, QKeyEvent, QKeySequence, QPainter,
     QPen, QPixmap, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
     QTextLayout, QTextOption, QPalette,
 )
@@ -280,20 +280,24 @@ class MarkdownBrowser(QTextBrowser):
         self.setMarkdown(self.make_markdown_paths_clickable(markdown))
         # Qt's default link palette can be nearly black on the dark Windows theme.
         palette = self.palette()
-        palette.setColor(QPalette.ColorRole.Link, QColor("#a8c7fa"))
-        palette.setColor(QPalette.ColorRole.LinkVisited, QColor("#a8c7fa"))
+        palette.setColor(QPalette.ColorRole.Link, QColor("#299fff"))
+        palette.setColor(QPalette.ColorRole.LinkVisited, QColor("#299fff"))
         self.setPalette(palette)
         block = self.document().begin()
         while block.isValid():
             fragment = block.begin()
             while not fragment.atEnd():
                 part = fragment.fragment()
-                if part.isValid() and part.charFormat().isAnchor():
+                fmt = part.charFormat()
+                if part.isValid() and (fmt.isAnchor() or fmt.fontWeight() >= QFont.Weight.Bold):
                     cursor = QTextCursor(self.document())
                     cursor.setPosition(part.position())
                     cursor.setPosition(part.position() + part.length(), QTextCursor.MoveMode.KeepAnchor)
                     style = QTextCharFormat()
-                    style.setForeground(QColor("#a8c7fa"))
+                    if fmt.isAnchor():
+                        style.setForeground(QColor("#299fff"))
+                        style.setFontUnderline(False)
+                    style.setFontWeight(QFont.Weight.DemiBold)
                     cursor.mergeCharFormat(style)
                 fragment += 1
             block = block.next()
@@ -301,8 +305,9 @@ class MarkdownBrowser(QTextBrowser):
 
     def _sync_document_size(self):
         self.document().setTextWidth(max(80, self.viewport().width()))
-        height = math.ceil(self.document().size().height()) + 8
-        self.setFixedHeight(max(30, height))
+        user = getattr(self.parentWidget(), "role", "") == "user"
+        height = math.ceil(self.document().size().height())
+        self.setFixedHeight(height if user else max(30, height + 8))
         if self.parentWidget():
             self.parentWidget().adjustSize()
         self.updateGeometry()
@@ -360,7 +365,7 @@ class MessageWidget(QFrame):
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*((18, 9, 18, 9) if role == "user" else (0, 0, 0, 0)))
+        layout.setContentsMargins(*((18, 13, 18, 13) if role == "user" else (0, 0, 0, 0)))
         layout.setSpacing(8)
         self.timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
         self.elapsed = None
@@ -369,7 +374,7 @@ class MessageWidget(QFrame):
         self.work.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.work.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.work.setCheckable(True)
-        self.work.setText("Working")
+        self.work.setText("Working…")
         self.work.setIcon(line_icon("chevron-right"))
         self.work.toggled.connect(self.toggle_work)
         self.work.hide()
@@ -400,6 +405,7 @@ class MessageWidget(QFrame):
             self.append_thinking("No local reasoning available for this response.")
             self.thinking_view.setFixedHeight(52)
         self.work.setChecked(False)
+        self.work.updateGeometry()
         self.work.show()
         self.toggle_work(False)
 
@@ -438,10 +444,10 @@ class MessageWidget(QFrame):
     def natural_width(self, maximum: int) -> int:
         if self.role != "user":
             return maximum
-        lines = self.browser.document().toPlainText().splitlines() or [""]
-        longest = max(len(line) for line in lines)
-        average = max(6, self.browser.fontMetrics().averageCharWidth())
-        return min(maximum, max(240, longest * average + 48))
+        self.browser.ensurePolished()
+        doc = self.browser.document()
+        doc.setTextWidth(maximum - 36)
+        return min(maximum, max(56, math.ceil(doc.idealWidth()) + 38))
 
 
 class MessageRow(QWidget):
@@ -817,7 +823,7 @@ class DiffHighlighter(QSyntaxHighlighter):
     def highlightBlock(self, text):
         style = QTextCharFormat()
         if text.startswith(("--- ", "+++ ", "### ", "@@")):
-            style.setForeground(QColor("#a8c7fa"))
+            style.setForeground(QColor("#299fff"))
         elif text.startswith("+"):
             style.setForeground(QColor("#a4d6ad"))
             style.setBackground(QColor("#213127"))
@@ -1451,10 +1457,10 @@ class ChatWindow(Navigation, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
-        self.setWindowTitle("Qwen Codex")
+        self.setWindowTitle("QN Codex")
         self.setWindowIcon(QIcon(str(self._icon_path())))
         self.resize(1360, 880)
-        self.setMinimumSize(920, 680)
+        self.setMinimumSize(600, 480)
         self.workspace = Workspace()
         global _ICON_COLOR
         _ICON_COLOR = "#606060" if self.workspace.state.get("settings", {}).get("theme") == "light" else "#c7c7c7"
@@ -1547,6 +1553,61 @@ class ChatWindow(Navigation, QMainWindow):
         base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
         return base / "QwenCodex.ico"
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._enable_windows_snap()
+
+    def _enable_windows_snap(self):
+        if QApplication.platformName() != "windows" or self.isFullScreen():
+            return
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.windll.user32
+        hwnd = wintypes.HWND(int(self.winId()))
+        # Keep the resizable native frame and caption styles for Windows Snap.
+        # WM_NCCALCSIZE below leaves the title bar itself to Qt.
+        style = user.GetWindowLongW(hwnd, -16)
+        required = 0x00C00000 | 0x00040000 | 0x00080000 | 0x00030000
+        self._snap_frame = True
+        if style & required != required:
+            user.SetWindowLongW(hwnd, -16, style | required)
+            user.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+
+    def nativeEvent(self, event_type, message):
+        if not getattr(self, "_snap_frame", False) or self.isFullScreen():
+            return super().nativeEvent(event_type, message)
+        import ctypes
+        from ctypes import wintypes
+        msg = wintypes.MSG.from_address(int(message))
+        user = ctypes.windll.user32
+        hwnd = wintypes.HWND(msg.hWnd)
+        if msg.message == 0x0083:  # WM_NCCALCSIZE
+            if msg.wParam and user.IsZoomed(hwnd):
+                # A maximized thick frame extends beyond the monitor work area.
+                rect = wintypes.RECT.from_address(msg.lParam)
+                dpi = round(96 * self.devicePixelRatioF())
+                pad = user.GetSystemMetricsForDpi(92, dpi)
+                dx = user.GetSystemMetricsForDpi(32, dpi) + pad
+                dy = user.GetSystemMetricsForDpi(33, dpi) + pad
+                rect.left += dx
+                rect.top += dy
+                rect.right -= dx
+                rect.bottom -= dy
+            return True, 0
+        if msg.message == 0x0084:  # WM_NCHITTEST, signed physical screen coordinates
+            point = wintypes.POINT(ctypes.c_short(msg.lParam).value, ctypes.c_short(msg.lParam >> 16).value)
+            user.ScreenToClient(hwnd, ctypes.byref(point))
+            x, y = (round(v / self.devicePixelRatioF()) for v in (point.x, point.y))
+            if not self.isMaximized():
+                col = 0 if x < 5 else 2 if x >= self.width()-5 else 1
+                row = 0 if y < 5 else 2 if y >= self.height()-5 else 1
+                hit = ((13, 12, 14), (10, 0, 11), (16, 15, 17))[row][col]
+                if hit:
+                    return True, hit
+            if self.childAt(x, y) is self.app_bar:
+                return True, 2  # HTCAPTION, Windows handles drag, restore and snap
+        return super().nativeEvent(event_type, message)
+
     def _build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
@@ -1554,7 +1615,7 @@ class ChatWindow(Navigation, QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        app_bar = AppBar(self)
+        app_bar = self.app_bar = AppBar(self)
         app_bar.setObjectName("appBar")
         app_bar_layout = QHBoxLayout(app_bar)
         app_bar_layout.setContentsMargins(12, 2, 12, 2)
@@ -1633,9 +1694,8 @@ class ChatWindow(Navigation, QMainWindow):
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_label.setToolTip("Ollama is not ready")
         self.status_label.setAccessibleName("Ollama status")
-        head.addWidget(self.status_label)
-        self.memory_button = self._icon_button("notebook-text", "Project memory", self.edit_memory)
-        head.addWidget(self.memory_button)
+        self.status_label.setParent(self)
+        self.status_label.hide()
         main.addWidget(header)
         self.find_bar = QFrame()
         self.find_bar.setObjectName("findBar")
@@ -1683,7 +1743,7 @@ class ChatWindow(Navigation, QMainWindow):
         composer.setSpacing(2)
         self.composer = Composer()
         self.composer.setObjectName("composer")
-        self.composer.setPlaceholderText("Work with Q1 Codex")
+        self.composer.setPlaceholderText("Work with QN Codex")
         self.composer.send_requested.connect(self.send_prompt)
         composer.addWidget(self.composer)
         self.tool_row = QWidget()
@@ -1887,6 +1947,10 @@ class ChatWindow(Navigation, QMainWindow):
         self._menu_action(file_menu, "Open Folder…", "Ctrl+O", self.choose_folder)
         self._menu_action(file_menu, "Attach files…", "Ctrl+U", self.pick_files)
         file_menu.addSeparator()
+        self.memory_button = self._menu_action(file_menu, "Project memory…", "", self.edit_memory)
+        self._menu_action(file_menu, "Ollama status…", "", lambda: QMessageBox.information(
+            self, "Ollama status", self.status_label.toolTip()))
+        file_menu.addSeparator()
         self._menu_action(file_menu, "Close", "Ctrl+W", self.new_chat)
         file_menu.addSeparator()
         self._menu_action(file_menu, "Quit", "Alt+F4", self.close)
@@ -1947,7 +2011,7 @@ class ChatWindow(Navigation, QMainWindow):
                 set_cursor(cursor)
 
     def _toggle_sidebar(self, checked=None):
-        visible = not self.sidebar_visible if checked is None else bool(checked)
+        visible = self.sidebar.isHidden() if checked is None else bool(checked)
         self.sidebar_visible = visible
         self.sidebar.setVisible(visible)
         if hasattr(self, "_toggle_sidebar_action"):
@@ -2232,6 +2296,10 @@ class ChatWindow(Navigation, QMainWindow):
                     if trace:
                         widget.append_thinking(trace)
                     widget.finish_work(message["elapsed"])
+                elif message["role"] == "assistant":
+                    widget.work.setText("Worked")
+                    widget.append_thinking("Esta respuesta anterior no tiene duración ni actividad registradas.")
+                    widget.thinking_view.setFixedHeight(54)
                 ids = message.get("version_ids") or [message.get("version_id")]
                 widget.version_ids = [value for value in ids if isinstance(value, str)]
                 for version_id in widget.version_ids:
@@ -2541,6 +2609,11 @@ class ChatWindow(Navigation, QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "sidebar"):
             self.sidebar.setFixedWidth(min(444, max(255, int(self.width() * .232))))
+            narrow = self.width() < 815
+            if narrow != getattr(self, "_narrow", False):
+                self._narrow = narrow
+                self.sidebar.setVisible(self.sidebar_visible and not narrow)
+                self._toggle_sidebar_action.setChecked(not self.sidebar.isHidden())
         if hasattr(self, "resize_grip") and self.centralWidget():
             root = self.centralWidget()
             self.resize_grip.move(root.width() - self.resize_grip.width(), root.height() - self.resize_grip.height())
@@ -2552,6 +2625,7 @@ class ChatWindow(Navigation, QMainWindow):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
             self._update_maximize_button()
+            QTimer.singleShot(0, self._enable_windows_snap)
             if hasattr(self, "resize_grip"):
                 self.resize_grip.setVisible(not self.isMaximized())
 
@@ -2962,6 +3036,7 @@ class ChatWindow(Navigation, QMainWindow):
                 self.last_prompt = prompt
                 self._add_message("user", prompt)
                 self.clone_message = self._add_message("assistant", "Verificando repositorios…")
+                self._set_processing(True)
                 self.composer.clear()
             self._checkout_plan = plan
             self._clone_finished([], [])
@@ -3018,15 +3093,15 @@ class ChatWindow(Navigation, QMainWindow):
         elif not active:
             timed = self._activity_timer.isActive()
             self._activity_timer.stop()
-            for message in (self.current_message, self.clone_message):
-                if message:
-                    message.set_activity("")
-                    if timed and message.elapsed is None:
-                        if message.thinking_view:
-                            self._recent_traces[(self.chat["id"], message.timestamp)] = message.thinking_view.toPlainText()
-                            if len(self._recent_traces) > 30:
-                                del self._recent_traces[next(iter(self._recent_traces))]
-                        message.finish_work(time.monotonic() - self._task_started)
+            message = self.clone_message or self.current_message
+            if message:
+                message.set_activity("")
+                if timed and message.elapsed is None:
+                    if message.thinking_view:
+                        self._recent_traces[(self.chat["id"], message.timestamp)] = message.thinking_view.toPlainText()
+                        if len(self._recent_traces) > 30:
+                            del self._recent_traces[next(iter(self._recent_traces))]
+                    message.finish_work(time.monotonic() - self._task_started)
             if timed:
                 self._save_chat()
                 self.conversation = list(self.chat["messages"])
@@ -3100,10 +3175,10 @@ class ChatWindow(Navigation, QMainWindow):
         if self.clone_plan_worker is not None or self.clone_worker is not None:
             return
         continuation, self._clone_next = self._clone_next, None
+        self._set_processing(False)
         self.clone_message = None
         self.clone_root = None
         self._checkout_plan = None
-        self._set_processing(False)
         self.composer.setFocus()
         self._refresh_undo()
         self._release_task_access()
@@ -3204,7 +3279,9 @@ class ChatWindow(Navigation, QMainWindow):
         message = self.clone_message or self.current_message
         if message:
             elapsed = int(time.monotonic() - self._task_started)
-            message.set_activity(f"{self._task_phase} · {elapsed} s")
+            message.work.setText(f"Working · {elapsed}s")
+            message.work.show()
+            message.set_activity(self._task_phase)
 
     def _context_status(self, maximum, active):
         if maximum:

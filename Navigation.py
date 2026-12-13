@@ -2,6 +2,7 @@
 from pathlib import Path
 import copy
 
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtCore import Qt, QSize, QTimer, QPoint
 from PySide6.QtWidgets import (QApplication, QLineEdit, QMenu, QFileDialog, QMessageBox, QHBoxLayout,
                                QListWidgetItem, QToolButton, QFrame, QStyledItemDelegate, QStyle,
@@ -9,6 +10,17 @@ from PySide6.QtWidgets import (QApplication, QLineEdit, QMenu, QFileDialog, QMes
 from LocalControls import Monitor, RepositoryDialog
 
 ROLE = Qt.ItemDataRole.UserRole
+
+
+class SidebarList(QListWidget):
+    release_x = None
+
+    def mouseReleaseEvent(self, event):
+        self.release_x = event.position().x()
+        try:
+            super().mouseReleaseEvent(event)
+        finally:
+            self.release_x = None
 
 
 class ChatDelegate(QStyledItemDelegate):
@@ -26,21 +38,32 @@ class ChatDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(painter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        if hover or opt.state & QStyle.StateFlag.State_Selected and kind == "chat":
-            painter.setBrush(palette.color(palette.ColorRole.Text))
-            painter.setOpacity(.085 if hover else .07)
+        selected = bool(index.data(ROLE + 3))
+        dark = palette.color(palette.ColorRole.Text).lightness() > 128
+        if kind in ("chat", "project") and (hover or selected):
+            painter.setBrush(QColor(("#282828" if selected else "#242424") if dark else
+                                    ("#dedede" if selected else "#e8e8e8")))
             painter.drawRoundedRect(rect, 11, 11)
-            painter.setOpacity(1)
         font = opt.font
-        font.setBold(kind == "section")
-        painter.setFont(font)
-        painter.setPen(palette.color(palette.ColorRole.Text))
-        painter.setOpacity(.52 if kind in ("section", "empty") else .92)
-        label = rect.adjusted(11, 0, -10, 0)
         if kind == "section":
+            font.setBold(True)
+        elif selected:
+            font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        ink = palette.color(palette.ColorRole.Text)
+        if dark:
+            ink = QColor("#fafafa" if selected else "#888888" if kind == "section"
+                         else "#555555" if kind == "empty" else "#cecece")
+        painter.setPen(ink)
+        label = rect.adjusted(11, 0, -10, 0)
+        if kind == "section" and hover:
+            x = label.left() + painter.fontMetrics().horizontalAdvance(opt.text) + 5
+            painter.setOpacity(.75)
             self.icon("chevron-right" if index.data(ROLE+2) else "chevron-down").paint(
-                painter, label.right()-17, rect.center().y()-8, 16, 16)
-            label.adjust(0, 0, -22, 0)
+                painter, x, rect.center().y()-8, 16, 16)
+            if opt.text in ("Projects", "Recents"):
+                self.icon("plus").paint(painter, rect.right()-32, rect.center().y()-9, 18, 18)
+            painter.setOpacity(1)
         elif kind == "project":
             self.icon("folder").paint(painter, label.left(), rect.center().y()-9, 18, 18)
             label.adjust(29, 0, 0, 0)
@@ -60,7 +83,7 @@ class Navigation:
         self.archive_mode = False
         self.folded = set(self.workspace.state.get("collapsed_sections", []))
         row = QHBoxLayout()
-        brand = QLabel("Q1 Codex")
+        brand = QLabel("QN Codex")
         brand.setObjectName("brand")
         row.addWidget(brand)
         row.addStretch()
@@ -88,7 +111,7 @@ class Navigation:
             b.setParent(self.sidebar)
             b.hide()
             setattr(self, name + "_button", b)
-        self.chats_list = QListWidget()
+        self.chats_list = SidebarList()
         self.chats_list.setMouseTracking(True)
         self.chats_list.setItemDelegate(ChatDelegate(self.chats_list, icon))
         self.chats_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
@@ -132,7 +155,10 @@ class Navigation:
             item.setData(ROLE, key)
             item.setData(ROLE+1, kind)
             item.setData(ROLE+2, extra)
-            item.setToolTip(name)
+            if kind in ("project", "chat"):
+                item.setToolTip(name)
+            item.setData(ROLE+3, (kind == "chat" and key == self.chat["id"]) or
+                         (kind == "project" and key == self.chat.get("project") and not self.chat.get("messages")))
             view.addItem(item)
             if kind == "chat" and key == self.chat["id"]:
                 view.setCurrentItem(item)
@@ -157,10 +183,16 @@ class Navigation:
         view.verticalScrollBar().setValue(offset)
 
     def activate_row(self, item):
-        from PySide6.QtGui import QCursor
         view = self.chats_list
         key, kind = item.data(ROLE), item.data(ROLE+1)
+        distance = view.visualItemRect(item).right() - view.release_x if view.release_x is not None else -1
         if kind == "section":
+            if 0 <= distance < 44 and key in ("Projects", "Recents"):
+                if key == "Projects":
+                    self.new_project()
+                else:
+                    self.new_chat()
+                return
             self.folded.symmetric_difference_update({key})
             self.workspace.state["collapsed_sections"] = sorted(self.folded)
             self.workspace.save()
@@ -173,7 +205,6 @@ class Navigation:
                 return
             self.choose_folder(key)
         elif kind == "chat":
-            distance = view.visualItemRect(item).right() - view.viewport().mapFromGlobal(QCursor.pos()).x()
             if 0 <= distance < 64:
                 self.flag_chat(key, "archived" if distance < 32 else "pinned")
             else:

@@ -113,7 +113,7 @@ def test_window_uses_codex_brand_chat_only_sidebar_and_status_dots(tmp_path, mon
     monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
     window = ui.ChatWindow()
 
-    assert window.windowTitle() == "Qwen Codex"
+    assert window.windowTitle() == "QN Codex"
     assert not window.windowIcon().isNull()
     assert window.windowFlags() & Qt.WindowType.FramelessWindowHint
     assert not hasattr(window, "projects_list")
@@ -359,6 +359,43 @@ def test_repository_local_stage_commit_push(tmp_path, monkeypatch):
     dialog.push()
     wait()
     assert git("-C", str(remote), "show", "main:sub/[test] a.txt") == "example"
+    window.close()
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_section_actions_work_duration_and_header(tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    app = app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    window.show()
+    app.processEvents()
+    assert window.status_label.isHidden()
+    assert window.composer.placeholderText() == "Work with QN Codex"
+    assert window.memory_button.text().startswith("Project memory")
+    view = window.chats_list
+    calls = []
+    monkeypatch.setattr(window, "new_project", lambda: calls.append("project"))
+    monkeypatch.setattr(window, "new_chat", lambda: calls.append("chat"))
+    for section in ("Projects", "Recents", "Pinned"):
+        item = view.findItems(section, Qt.MatchFlag.MatchExactly)[0]
+        rect = view.visualItemRect(item)
+        pt = rect.center()
+        pt.setX(rect.right()-23)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=pt)
+    assert calls == ["project", "chat"]
+    assert window.folded == {"Pinned"}
+    window._add_message("user", "Clone")
+    reply = window.clone_message = window._add_message("assistant", "Done")
+    window._set_processing(True)
+    window._task_started -= 95
+    window._finish_clone_workers_if_idle()
+    assert reply.work.text() == "Worked for 1m 35s"
+    assert not reply.work.isHidden()
+    assert store.load_chat(window.chat["id"])["messages"][-1]["elapsed"] == 95
     window.close()
     window.deleteLater()
     app.processEvents()
