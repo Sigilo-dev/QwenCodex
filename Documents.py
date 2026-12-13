@@ -620,6 +620,84 @@ class PatchConflict(FileAccessError):
         self.hint = hint
 
 
+def validation_request(prompt):
+    """A standalone verification must never enter the write-capable model loop."""
+    if re.search(r"(?i)\b(?:edita|cambia|modifica|agrega|crea|genera|corrige|arregla|repara|fix|edit|update)\w*\b", prompt):
+        return False
+    return bool(re.match(
+        r"(?i)^\s*[¿¡]*(?:(?:por favor|ahora|puedes|please|solo|sólo)\s*[, ]+)*"
+        r"(?:v[aá]l[ií]da(?:r|lo|la|los|las)?|validar(?:lo|la|los|las)|validate|"
+        r"verif[ií]ca(?:lo|la|los|las)|compru[eé]ba(?:lo|la|los|las)|"
+        r"(?:verifica|comprueba|revisa)\s+(?:los cambios|la sintaxis|que funcione))\b", prompt))
+
+
+def validation_target(prompt, paths, deliveries, root):
+    if paths:
+        return Path(paths[0]) if len(paths) == 1 else None
+    last = Path(deliveries[max(deliveries)]) if deliveries else None
+    names = re.findall(r"(?i)(?<![\w.-])([\w-][\w.-]*\.[a-z0-9]{1,10})\b", prompt)
+    if len(names) > 1 or "/" in prompt or "\\" in prompt:
+        return None
+    if names:
+        if re.search(r"(?i)\b(?:escritorio|desktop)\b", prompt):
+            desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+            return Path(desktop) / names[0] if desktop else None
+        if last and last.name.casefold() == names[0].casefold():
+            return last
+        return Path(root) / names[0] if root else None
+    return last
+
+
+def validation_report(worker, target, *, unchanged=None):
+    from FileOperations import decode_text
+    from RepositoryIntelligence import GRAMMARS, MAX_PARSE_BYTES
+    if target is None:
+        return "Indica la ruta de un archivo para validarlo. No hice cambios."
+    target = worker.files.require_task_scope(target)
+    worker.progress.emit(f"Validando {target.name} en modo de solo lectura…")
+    if not target.is_file():
+        reason = "es una carpeta" if target.is_dir() else "no existe"
+        return f"Comprobé `{target}`. El destino {reason}. No hice cambios."
+    data = worker.files.read_bytes(target)
+    if unchanged is not None and data != unchanged:
+        raise FileAccessError(f"El archivo cambió durante la comprobación: {target}")
+    text = decode_text(data).text
+    suffix = target.suffix.lower()
+    language = Path("index.html") if suffix == ".htm" else target
+    prefix = (f"La propuesta coincide con el contenido de `{target}`. No volví a escribirlo."
+              if unchanged is not None else f"Leí `{target}` ({len(data):,} bytes). No hice cambios.")
+    if len(data) > MAX_PARSE_BYTES or language.suffix.lower() not in GRAMMARS:
+        return prefix + "\n\nSolo comprobé la lectura. El tamaño o el formato impide el análisis de sintaxis."
+    checks = [(language, text, GRAMMARS[language.suffix.lower()][0].upper())]
+    if suffix in {".html", ".htm"}:
+        markup = PageMarkup(text)
+        if re.search(r"(?i)<html\b", text) and (
+                markup.html_starts != 1 or len(markup.html_ends) != 1 or
+                markup.body_starts != 1 or markup.body_ends != 1):
+            return prefix + "\n\nEncontré una estructura HTML incompleta o duplicada."
+        for tag, ext, label in (("script", "js", "JavaScript"), ("style", "css", "CSS")):
+            for match in re.finditer(fr"(?is)<{tag}\b([^>]*)>(.*?)</{tag}>", text):
+                if not match[2].strip():
+                    continue
+                if tag == "script" and re.search(r"(?i)\btype\s*=", match[1]) and not re.search(
+                        r"(?i)javascript|ecmascript|module", match[1]):
+                    continue
+                checks.append((Path("inline." + ext), match[2], label))
+    passed, errors = [], []
+    for path, content, label in checks:
+        if parse_code(path, content).root_node.has_error:
+            errors.append(label)
+        else:
+            passed.append(label)
+    if worker.files.read_bytes(target) != data:
+        raise FileAccessError(f"El archivo cambió durante la comprobación: {target}")
+    if errors:
+        return prefix + "\n\nDetecté errores de sintaxis en " + ", ".join(dict.fromkeys(errors)) + "."
+    details = ", ".join(dict.fromkeys(passed))
+    return (prefix + f"\n\nNo detecté errores de sintaxis en {details}. "
+            "No ejecuté el archivo ni comprobé su comportamiento.")
+
+
 def edit_file(worker, target):
     from FileOperations import decode_text, normalize_newlines
     target = worker.files.require_task_scope(target)
@@ -686,6 +764,10 @@ def edit_file(worker, target):
                     not isinstance(e, dict) or set(e) != {"old_text", "new_text"} for e in edits):
                 raise FileAccessError("Se necesitan reemplazos de texto concretos.")
             updated_text, changed = resolve_edits(source, edits)
+            if updated_text == source:
+                message = validation_report(worker, target, unchanged=baseline)
+                worker.diagnostic.emit(dict(result.get("_ollama", {}), code="complete"))
+                return dict(kind="reply", message=message, changes=[])
             item = dict(operation="replace", path=str(target), old_text=source, new_text=updated_text)
             plan = worker.files.prepare_changes([item], f"Editar {target.name}")
             if plan.before.get(target) != baseline or set(plan.after) != {target}:

@@ -291,3 +291,45 @@ def test_same_insertion_inside_two_contexts_is_applied_once():
     edits[1]["new_text"] = "top\nleft\nother\nright\nbottom"
     with pytest.raises(Documents.PatchConflict):
         Documents.resolve_edits(source, edits)
+
+
+def test_validate_after_folder_and_noop(window, monkeypatch, tmp_path):
+    _, w = window
+    desktop = tmp_path / "Desktop"
+    desktop.mkdir()
+    monkeypatch.setattr(Documents.QStandardPaths, "writableLocation", lambda _: str(desktop))
+    html = "<html><style>p{color:red}</style><body>Calendario<script>let phase=1;</script></body></html>"
+    def chat(messages, *args, **kwargs):
+        if kwargs.get("document"):
+            return dict(content=html, _ollama={})
+        if kwargs.get("schema") == Documents.EDIT_SCHEMA:
+            return dict(edits=[dict(old_text="Calendario", new_text="Calendario")])
+        return dict(kind="proposal", message="mkdir", changes=[
+            dict(operation="mkdir", path=str(w.files.working_root / "backup"))])
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, "Crea en mi escritorio una web con un calendario")
+    path = desktop / "calendario.html"
+    before = path.stat().st_mtime_ns
+    run_prompt(window, "Ahora cambia el fondo del calendario")
+    message = w.conversation[-1]["content"]
+    assert "coincide" in message and "JavaScript" in message and "CSS" in message
+    assert path.stat().st_mtime_ns == before and len(w.history.entries) == 1
+    run_prompt(window, "Crea una carpeta backup")
+    assert len(w.history.entries) == 2
+    monkeypatch.setattr(w.client, "chat", lambda *a, **k: pytest.fail("unexpected model call"))
+    run_prompt(window, "VALIDALOS AHORA")
+    assert str(path) in w.conversation[-1]["content"] and "JavaScript" in w.conversation[-1]["content"]
+    path.write_text(html.replace("phase=1", "phase="))
+    run_prompt(window, "Valídalos ahora")
+    assert "Detecté errores de sintaxis en JavaScript" in w.conversation[-1]["content"]
+    assert len(w.history.entries) == 2
+
+
+def test_validation_without_target_never_creates_anything(window, monkeypatch):
+    _, w = window
+    monkeypatch.setattr(w.client, "chat", lambda *a, **k: pytest.fail("unexpected model call"))
+    run_prompt(window, "Valida los cambios")
+    assert "Indica la ruta" in w.conversation[-1]["content"]
+    run_prompt(window, "Valida missing.html")
+    assert "no existe" in w.conversation[-1]["content"]
+    assert not w.history.entries

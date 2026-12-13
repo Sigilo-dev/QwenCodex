@@ -969,7 +969,12 @@ class ProjectTaskWorker(QThread):
                 from Documents import page_target, generate_page
                 from ProjectRename import requested_brand, prepare_rename
                 if not self.after_clone and not self.ledger:
-                    from Documents import follow_up, edit_file, edit_target
+                    from Documents import (follow_up, edit_file, edit_target, validation_request,
+                                           validation_target, validation_report)
+                    if validation_request(self.prompt):
+                        path = validation_target(self.prompt, self.requested_paths, self.deliveries, self.files.working_root)
+                        self.completed.emit(dict(kind="reply", message=validation_report(self, path), changes=[]))
+                        return
                     editing = self.edit_target or edit_target(self.prompt, self.requested_paths,
                                                               self.deliveries, self.files.working_root)
                     if editing:
@@ -2716,6 +2721,9 @@ class ChatWindow(QMainWindow):
             entry = versions.get(msg.get("version_id"))
             if entry and (path := entry.get("validation", {}).get("document")):
                 self.worker.deliveries[user_index] = path
+            elif entry and (entry.get("directory") or {}).get("operation") == "mkdir":
+                # Folder creation does not supersede a file delivered earlier in the chat.
+                continue
             elif entry:
                 files = [item["path"] for item in entry.get("after", []) if item.get("sha256")]
                 if len(files) == 1:
@@ -2732,7 +2740,8 @@ class ChatWindow(QMainWindow):
         self.client.on_thinking = self.worker.thinking_chunk.emit if self.show_local_thinking else None
         self.worker.task_store = (self.workspace, self.chat["id"])
         from ProjectRename import requested_brand
-        if self.chunk_tasks and not self.worker.edit_target and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
+        from Documents import validation_request
+        if self.chunk_tasks and not validation_request(prompt) and not self.worker.edit_target and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
             if not scopes:
                 scopes = [self.files.working_root]
