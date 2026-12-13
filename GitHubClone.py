@@ -96,7 +96,7 @@ _SLOT = re.compile(
     r"repo(?:sitory|sitorio)?(?:[-_ ]+name)?|name)\s*[}>\]]+"
 )
 _ACTION = re.compile(
-    r"(?i)\b(?:cambi\w*|modific(?:a\w*|ue\w*)|edit\w*|reemplaz\w*|sustitu\w*|"
+    r"(?i)\b(?:cambi\w*|modific(?:a\w*|ue\w*)|edit\w*|ree?mpl[aá]?z\w*|sustitu\w*|"
     r"renombr\w*|crea\w*|agreg\w*|añad\w*|elimin\w*|borr\w*|quit\w*|"
     r"mueve\w*|mover|copia\w*|corrig\w*|arregl\w*|actualiz\w*|adapt\w*|"
     r"implement\w*|refactor\w*|revis\w*|analiz\w*|explic\w*|busca\w*|"
@@ -392,7 +392,8 @@ class CheckoutPlan:
 
 def checkout_steps(prompt):
     """Separate explicit numbered instructions, keeping free-form constraints together."""
-    task = clone_followup(prompt)
+    from PromptInput import process_input
+    task = clone_followup(process_input(prompt).text)
     if not task:
         return []
     parts = re.split(r"(?im)^\s*(?:paso\s+|step\s+)?\d{1,2}[.):\-]\s+", task)

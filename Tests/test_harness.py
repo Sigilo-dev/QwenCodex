@@ -153,3 +153,29 @@ def test_queue_isolated_import_and_cancel(tmp_path, monkeypatch):
     assert "evidence 2" in str(window._bounded_history())
     window.close()
     app.processEvents()
+
+
+def test_repeated_read_can_finish_with_a_scoped_patch(tmp_path):
+    files = FileOperations()
+    files.set_working_root(tmp_path)
+    target = tmp_path / "app.py"
+    target.write_text("value = 1")
+    calls = []
+
+    class Client:
+        def chat(self, *args, schema, **kwargs):
+            calls.append(schema["properties"]["kind"]["enum"])
+            if len(calls) < 3:
+                return dict(kind="inspect", requests=[dict(action="read_section", path=str(target), line=1)],
+                            changes=[], message="read")
+            return dict(kind="proposal", message="edit", changes=[dict(operation="patch", path=str(target),
+                        edits=[dict(old_text="value = 1", new_text="value = 2", expected_count=1)])])
+
+    worker = ui.ProjectTaskWorker(Client(), files, "Modifica el valor del proyecto", [], [], "test", 8192)
+    results, errors = [], []
+    worker.completed.connect(results.append)
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert not errors and len(calls) == 3 and calls[-1] == ["reply", "proposal"]
+    assert results[0]["_plan"].after[target] == b"value = 2"
+    assert target.read_text() == "value = 1"

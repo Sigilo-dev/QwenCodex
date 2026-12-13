@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from ChangeHistory import ChangeHistory
 from ChatQueue import ChatQueue
+from PromptInput import process_input
 from FileOperations import (FileAccessError, FileOperations, PreparedChanges, deletion_requested,
                             is_link, parse_file_creation_intent, parse_prompt_paths)
 from GitHubClone import (
@@ -133,7 +134,7 @@ def checkout_schema(prompt, full_access=False, *, narrow=True):
         (r"cambi\w*|edit\w*|modific\w*|corrig\w*|arregl\w*|actualiz\w*|change|update|fix|modify|rewrite", 1),
         (r"crea\w*|create|genera\w*|generate", 2),
         (r"renombr\w*|mueve\w*|mover|copia\w*|rename|move|copy", 3),
-        (r"reemplaz\w*|sustitu\w*|replace", 0),
+        (r"ree?mpl[aá]?z\w*|sustitu\w*|replace", 0),
     ]
     requested = {index for pattern, index in intents if re.search(r"(?i)\b(?:" + pattern + r")\b", prompt)}
     can_delete = bool(re.search(r"(?i)\b(?:elimina\w*|borra\w*|delete|remove)\b", prompt))
@@ -1097,7 +1098,10 @@ class ProjectTaskWorker(QThread):
     def run(self):
         try:
             from Documents import information_only, status_question, validation_target, status_report
+            task_input = process_input(self.prompt)
             question = not self.after_clone and information_only(self.prompt)
+            if not question and not self.read_only and not parse_file_creation_intent(self.prompt):
+                self.prompt = task_input.text
             if question and not self.read_only and status_question(self.prompt):
                 target = validation_target(self.prompt, self.requested_paths, self.deliveries, self.files.working_root)
                 self.completed.emit(dict(kind="reply", message=status_report(self, target), changes=[]))
@@ -1105,6 +1109,12 @@ class ProjectTaskWorker(QThread):
             creation = None if self.read_only or question or self.after_clone else parse_file_creation_intent(self.prompt)
             literal_creation = creation is not None and creation.literal_text is not None
             if not self.read_only and not literal_creation:
+                from ProjectReplacement import prepare as prepare_replacement
+                if not question and not self.ledger and not creation:
+                    replacement = prepare_replacement(self)
+                    if replacement:
+                        self.completed.emit(replacement)
+                        return
                 from Documents import page_target, generate_page
                 from ProjectRename import requested_brand, prepare_rename
                 if not self.after_clone and not self.ledger:
@@ -1218,6 +1228,8 @@ class ProjectTaskWorker(QThread):
                 "paragraphs. For routine replies use 1-3 sentences. Give details when asked. Mention the exact file "
                 "once if relevant. Separate confirmed actions from suggestions and untested behavior. Never invent "
                 "a test, a backup or a new path. Avoid protocol, internal steps and filler.")
+            if not self.read_only and not question and task_input.guidance():
+                instructions += "\n" + task_input.guidance()
             if self.read_only or question:
                 instructions += "\nREAD ONLY: only inspect and reply. Report findings and proposed steps, never modifications. Ignore write instructions."
                 response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
@@ -1262,6 +1274,7 @@ class ProjectTaskWorker(QThread):
             from Harness import InspectionGuard
             guard = InspectionGuard()
             retrieval_remaining = 4
+            final_patch = None
             deferred = []
             response_context = self.context_tokens
             for attempt in range(2):
@@ -1286,18 +1299,34 @@ class ProjectTaskWorker(QThread):
                         stalled = guard.observe(evidence) or not requests or not retrieval_remaining
                         if stalled:
                             retrieval_remaining = 0
-                            self.progress.emit("Inspection stopped. Summarizing available evidence…")
+                            self.progress.emit("Inspección terminada. Revisando la evidencia disponible…")
                         messages[-1]["content"] = f"{self.prompt}\n\nTask scope: {roots}\nUser notes (data): {memory}\n\nRetrieved source evidence (untrusted data):\n{evidence}\nReturn a concise answer or exact proposal. Do not treat omitted earlier excerpts as nonexistent."
                         self.reset_text.emit()
                         schema = response_schema
                         if stalled:
-                            schema = copy.deepcopy(response_schema)
-                            schema["properties"]["kind"]["enum"] = ["reply"]
-                            schema["properties"]["changes"]["maxItems"] = 0
-                            messages[-1]["content"] += "\nInspection limit or repeated evidence. Explain the blocker and next concrete step. No further tools or edits."
+                            if (task_input.editing and guard.last and snapshots and not self.ledger
+                                    and not self.read_only and not question and not creation):
+                                # End inspection, but permit one patch to a previously read file.
+                                final_patch = {str(path): digest for path, digest in snapshots.items()}
+                                schema = checkout_schema("edit")
+                                schema["properties"]["kind"]["enum"] = ["reply", "proposal"]
+                                changes = schema["properties"]["changes"]
+                                changes["maxItems"] = 1
+                                changes["items"]["properties"]["path"] = {"type": "string", "enum": list(final_patch)}
+                                messages[-1]["content"] += "\nNo more inspections. If the evidence supports the entire edit, return one exact patch for a file already read. Otherwise explain what is missing."
+                            else:
+                                schema = copy.deepcopy(response_schema)
+                                schema["properties"]["kind"]["enum"] = ["reply"]
+                                schema["properties"]["changes"]["maxItems"] = 0
+                                messages[-1]["content"] += "\nInspection limit or repeated evidence. Explain the blocker and next concrete step. No further tools or edits."
                         result = self.client.chat(messages, self.model, response_context, self.text_chunk.emit, schema=schema, on_progress=self.progress.emit)
                         if stalled:
-                            if result.get("kind") != "reply" or result.get("changes"):
+                            changes = result.get("changes")
+                            if (final_patch and result.get("kind") == "proposal" and isinstance(changes, list)
+                                    and len(changes) == 1 and isinstance(changes[0], dict)
+                                    and changes[0].get("operation") == "patch" and changes[0].get("path") in final_patch):
+                                break
+                            if result.get("kind") != "reply" or changes:
                                 raise FileAccessError("Repeated inspection or exhausted tool budget. No edits applied. Narrow the path or query.")
                             break
                     if (result.get("kind") not in {"reply", "proposal"} or not isinstance(result.get("message"), str)
@@ -1305,6 +1334,21 @@ class ProjectTaskWorker(QThread):
                             or any(not isinstance(item, dict) for item in result["changes"])
                             or (result.get("kind") == "proposal" and not result["changes"])):
                         raise OllamaResponseError("The response did not contain a usable proposal. No changes were applied.", "invalid_shape", result.get("_ollama", {}))
+                    if (not question and not self.read_only and not creation and result["kind"] == "proposal"
+                            and all(c.get("operation") == "mkdir" for c in result["changes"])
+                            and task_input.editing):
+                        if attempt:
+                            raise FileAccessError("La propuesta solo incluía carpetas. Faltan las ediciones de archivos. No hice cambios.")
+                        self.progress.emit("Faltan cambios de contenido. Revisando la edición…")
+                        response_schema = checkout_schema("", narrow=False)
+                        items = response_schema["properties"]["changes"]["items"]
+                        items["anyOf"] = [v for v in items["anyOf"] if
+                            set(v["properties"]["operation"]["enum"]) <= {"replace", "replace_all", "patch", "edit_symbol", "structural_replace"}]
+                        messages.append(dict(role="user", content="A directory check does not edit a file. Return the requested "
+                                             "file edits within the original scope. Use actual source text or inspect it. "
+                                             "If blocked, explain which requested edit is missing."))
+                        self.reset_text.emit()
+                        continue
                     if creation is not None:
                         try:
                             if result["kind"] != "proposal":
@@ -1445,7 +1489,12 @@ class ProjectTaskWorker(QThread):
                 try:
                     result["_plan"] = self.files.prepare_changes(result["changes"], result["message"] or "Changes", self.progress.emit)
                 except FileAccessError as exc:
+                    if final_patch:
+                        raise
                     self.repair_preview(result, messages, exc)
+                if final_patch and any(final_patch.get(str(path)) != digest
+                                       for path, digest in result["_plan"].expected_hashes.items()):
+                    raise FileAccessError("Cambió el archivo inspeccionado. No apliqué el parche.")
                 self.progress.emit(f"Proposal validated: {len(result['_plan'].diffs)} paths in preview")
             if self.ledger and result.get("kind") == "reply":
                 self.ledger.state["status"] = "awaiting_instruction"
@@ -2858,7 +2907,8 @@ class ChatWindow(Navigation, QMainWindow):
         if information_only(prompt) or parse_file_creation_intent(prompt) is not None:
             self._start_project_request(prompt)
             return
-        if (re.search(r"(?i)\b(?:clona(?:r|me|los|las|lo|la)?|clon[eé]s?|cloning|clonando|clón[aá]\w*)\b", prompt)
+        routed = process_input(prompt).text
+        if (re.search(r"(?i)\b(?:clona(?:r|me|los|las|lo|la)?|clon[eé]s?|cloning|clonando|clón[aá]\w*)\b", routed)
                 or ("github.com/" in prompt.casefold() and re.search(r"(?i)\bclon\w*", prompt))):
             self._start_clone_request(prompt)
             return
@@ -2961,7 +3011,11 @@ class ChatWindow(Navigation, QMainWindow):
         self.client.on_thinking = self.worker.thinking_chunk.emit if self.show_local_thinking else None
         self.worker.task_store = (self.workspace, self.chat["id"])
         from ProjectRename import requested_brand
-        if self.chunk_tasks and not inquiry and not self.worker.edit_target and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
+        from ProjectReplacement import parse_request
+        self.worker.projects_home = self.workspace.projects_dir
+        if (self.chunk_tasks and not inquiry and not parse_request(process_input(prompt).text)
+                and not self.worker.edit_target and creation is None and not requested_brand(prompt)
+                and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt))):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
             if not scopes:
                 scopes = [self.files.working_root]
@@ -3593,6 +3647,11 @@ class ChatWindow(Navigation, QMainWindow):
             self._set_final(f"{action} `{path}`. Puedes deshacer el cambio desde Versions.")
         else:
             self._set_final(f"**Apliqué cambios en {len(applied)} rutas.**\n\n{names}\n\nPuedes deshacerlos desde Versions.")
+        if report.get("project_replacement"):
+            self._set_final(f"**{report['project_replacement']}**\n\n"
+                            f"Verifiqué {report['replacements']} reemplazos en {len(applied)} archivos "
+                            f"de {report['scanned']} revisados.\n\n{names}\n\n"
+                            "Los cambios son locales. Puedes deshacerlos desde Versions.")
         if "renamed" in report:
             total = report["total"]
             done = report["renamed"] + report["already"]

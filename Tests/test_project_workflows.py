@@ -380,3 +380,94 @@ def test_informational_query_rejects_model_writes_in_full_access(window, monkeyp
     run_prompt(window, "¿Cómo funciona este calendario?")
     assert not path.exists() and not w.history.entries
     assert "No modifiqué" in w.conversation[-1]["content"]
+
+
+@pytest.mark.parametrize("prompt", [
+    "tienes que cambiar gpt 6.2 Astra por gpt 6.3 Astra En toda la skill no solo ese documento",
+    "Reemplaza todo lo que es astra 6.2 por astra 6.3 y luego dime los archivos",
+    "en este repositorio existen documentos donde se menciona a GPT 6.2 astra, y en este caso "
+    "estaremos reemplazándolo por GPT 6.3 astra en todos los documentos",
+])
+def test_project_version_change_across_hidden_directories(window, monkeypatch, prompt):
+    _, w = window
+    root = w.workspace.projects_dir / "sample"
+    skill = root / ".agents" / "skills" / "demo" / "SKILL.md"
+    config = root / ".codex" / "role.toml"
+    for path in (skill, config):
+        path.parent.mkdir(parents=True)
+    skill.write_bytes(b"GPT-6.2 Astra, Astra 6.2\r\nGPT-6.2 Sol; Astra 6.20; Astra 6.2.1\r\n")
+    config.write_bytes(b'model = "gpt-6.2-astra"\r\n')
+    w.files.set_working_root(root)
+    monkeypatch.setattr(w.client, "chat", lambda *a, **kw: pytest.fail("Unnecessary inference"))
+    run_prompt(window, prompt)
+    assert "3 reemplazos" in w.current_message.text
+    assert str(config) in w.current_message.text and str(skill) in w.current_message.text
+    assert skill.read_bytes() == b"GPT-6.3 Astra, Astra 6.3\r\nGPT-6.2 Sol; Astra 6.20; Astra 6.2.1\r\n"
+    assert config.read_bytes() == b'model = "gpt-6.3-astra"\r\n'
+    run_prompt(window, prompt)
+    assert "No hice cambios" in w.current_message.text
+    assert len(w.history.entries) == 1
+
+
+def test_clone_typo_keeps_replacement_and_constraints():
+    from GitHubClone import checkout_steps
+    from ProjectReplacement import parse_request
+    prompt = ("Clona este modelo remplza todo lo que es astra 6.2 por astra 6.3 y luego dime los archivos donde los remplazaste.\n"
+              "https://github.com/example/project\nAun no hagas un commit, ni push , solo dime para yo revisarlo manualmente")
+    step, = checkout_steps(prompt)
+    assert step.startswith("reemplaza") and "ni push" in step
+    assert parse_request(step)[-2:] == ("astra 6.2", "astra 6.3")
+
+
+def test_folder_proposal_does_not_complete_edit(window, monkeypatch):
+    _, w = window
+    root = w.files.working_root
+    target = root / "app.py"
+    target.write_text("x = 1")
+    calls = []
+    def chat(*args, **kwargs):
+        calls.append(1)
+        item = (dict(operation="mkdir", path=str(root)) if len(calls) == 1 else
+                dict(operation="replace", path=str(target), old_text="x = 1", new_text="x = 2"))
+        return dict(kind="proposal", message="edit", changes=[item])
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, "Modifica el valor de x del proyecto a 2")
+    assert target.read_text() == "x = 2" and len(calls) == 2
+
+
+def test_literal_replacement_and_scope_limits():
+    from ProjectReplacement import parse_request
+    for prompt in ("no cambies Astra 6.2 por Astra 6.3 en todo el proyecto",
+                   "cambia Astra 6.2 por Astra 6.3 en todo excepto tests",
+                   "cambia Astra 6.2 por Astra 6.3 solo en README.md",
+                   "explica cómo cambiar todo Astra 6.2 por Astra 6.3"):
+        assert parse_request(prompt) is None
+    assert parse_request('Cambia "Blue Fox" por "Red Fox" en todo el proyecto')[-2:] == ("Blue Fox", "Red Fox")
+
+
+def test_input_transform_protects_user_data_and_negations():
+    from PromptInput import process_input
+    data = ('"remplza" por "cambai" en todo el proyecto. No hagas commit ni push. '
+            'Dime los archivos. https://github.com/me/remplza\n'
+            'E:\\demo\\remplza.py\n\x60\x60\x60\nremplza\n\x60\x60\x60')
+    task = process_input("remplza " + data)
+    assert task.text == "reemplaza " + data
+    assert task.editing and task.local_only and task.list_files
+    assert process_input(task.text) == task
+    literal = "Crea un archivo con el texto: remplza todo"
+    assert process_input(literal).text == literal
+    assert process_input("no cambai eso").text == "no cambai eso"
+
+
+def test_model_gets_normalized_request_but_chat_keeps_original(window, monkeypatch):
+    _, w = window
+    prompt = "Por favor modifca el valor principal y dime los archivos. Sin commit ni push."
+    seen = []
+    def chat(messages, *args, **kwargs):
+        seen.extend(messages)
+        return dict(kind="reply", changes=[], message="Indica el archivo")
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, prompt)
+    assert prompt in [message["content"] for message in w.conversation]
+    assert "modifica el valor" in seen[-1]["content"]
+    assert "Do not commit or push" in seen[0]["content"]
