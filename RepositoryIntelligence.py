@@ -545,7 +545,18 @@ def validate_syntax(before, after):
         previous = before.get(path)
         baseline = analyze(path, decode_text(previous).text) if previous else None
         if metadata["syntax_errors"] and (baseline is None or not baseline["syntax_errors"]):
-            raise FileAccessError(f"The proposed edit introduces syntax errors: {path}")
+            from EditRecovery import PatchConflict
+            text = decode_text(raw).text
+            node = parse_code(path, text).root_node
+            while not (node.is_error or node.is_missing):
+                child = next((c for c in node.children if c.has_error), None)
+                if child is None:
+                    break
+                node = child
+            row, col = node.start_point
+            excerpt = text.encode("utf8")[max(0, node.start_byte-300):node.start_byte+300]
+            raise PatchConflict(f"The proposed edit introduces syntax errors: {path} ({row+1}:{col+1})",
+                                "Invalid proposed source nearby:\n" + excerpt.decode("utf8", "replace"))
         if not metadata["syntax_errors"]:
             new_names = Counter((tuple(s["scope"]), s["name"]) for s in metadata["symbols"])
             old_names = Counter((tuple(s["scope"]), s["name"]) for s in baseline["symbols"]) if baseline else Counter()

@@ -515,3 +515,24 @@ def test_project_card_in_window_and_sources(tmp_path, monkeypatch):
     window.close()
     window.deleteLater()
     app.processEvents()
+
+
+def test_activity_auto_expands_and_collapses_without_placeholder():
+    app_instance()
+    widget = ui.MessageWidget("assistant", "Qwen is responding…")
+    widget.begin_work()
+    widget.set_activity("Verificando cambios")
+    widget.set_activity("Verificando cambios")
+    assert widget.work.isChecked() and widget.browser.isHidden()
+    assert widget.steps == ["Verificando cambios"] and not widget.activity.isHidden()
+    assert all(button.isHidden() for button in widget.actions)
+    widget.append_thinking("local trace")
+    assert not widget.notes_button.isHidden() and widget.thinking_view.isHidden()
+    widget.notes_button.click()
+    assert not widget.thinking_view.isHidden()
+    widget.set_text("Listo")
+    widget.finish_work(78)
+    assert widget.work.text() == "Worked for 1m 18s"
+    assert widget.activity.isHidden() and not widget.browser.isHidden()
+    widget.work.click()
+    assert not widget.activity.isHidden()

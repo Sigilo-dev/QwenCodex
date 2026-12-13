@@ -256,3 +256,5 @@ QFrame#modalShade { background:rgba(0,0,0,42); border:0; }
 #floatingDialogSurface QFileDialog QAbstractItemView { border:none; border-radius:9px; padding:4px; font-size:11pt; }
 #floatingDialogSurface QFileDialog QHeaderView::section { background:#343434; border:none; padding:6px; }
 #floatingDialogSurface QFileDialog QComboBox { background:#343434; border:1px solid #424242; border-radius:9px; }
+#assistantMessage #taskActivity { color:#999; font-size:12.5pt; padding:6px 4px; background:transparent; }
+#assistantMessage QPlainTextEdit#workNotes { color:#b7b7b7; background:transparent; border:0; padding:0; font-family:"Segoe UI"; font-size:12pt; }

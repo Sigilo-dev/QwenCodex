@@ -977,12 +977,25 @@ class FileOperations:
                         raise FileAccessError(f"Search context is invalid in {path}.")
                     if not isinstance(edit.get("new_text"), str):
                         raise FileAccessError(f"Replacement text is invalid in {path}.")
-                    old, new = normalize_newlines(edit["old_text"]), normalize_newlines(edit["new_text"])
-                    count, expected = text.count(old), edit.get("expected_count", 1)
-                    if not isinstance(expected, int) or expected < 1 or count != expected:
-                        raise FileAccessError(f"Conflict in {path}: expected {expected} match(es), found {count}.")
-                    text = text.replace(old, new)
-                    replacements += count
+                if kinds <= {"patch", "replace", "create"} and all(
+                        type(e.get("expected_count", 1)) is int and e.get("expected_count", 1) == 1
+                        and e["old_text"].strip() for e in edits):
+                    from EditRecovery import PatchConflict, resolve_edits
+                    try:
+                        text, applied = resolve_edits(text, edits)
+                    except PatchConflict as exc:
+                        conflict = PatchConflict(f"Conflict in {path}: {exc}", exc.hint)
+                        conflict.snapshot = before.copy()
+                        raise conflict from exc
+                    replacements += applied
+                else:
+                    for edit in edits:
+                        old, new = normalize_newlines(edit["old_text"]), normalize_newlines(edit["new_text"])
+                        count, expected = text.count(old), edit.get("expected_count", 1)
+                        if type(expected) is not int or expected < 1 or count != expected:
+                            raise FileAccessError(f"Conflict in {path}: expected {expected} match(es), found {count}.")
+                        text = text.replace(old, new)
+                        replacements += count
                 virtual[k] = encode_text(text, doc.encoding, doc.newline)
 
             elif op == "create":
@@ -1030,7 +1043,11 @@ class FileOperations:
         before = {path: before[path] for path in after}
         if len(after) > 200:
             raise FileAccessError("Too many affected paths. Split the task; no changes were applied.")
-        validation = validate_syntax(before, after)
+        try:
+            validation = validate_syntax(before, after)
+        except FileAccessError as error:
+            error.snapshot = before.copy()
+            raise
         validation["replacements"] = replacements
         validation["count_kind"] = "literal matches"
         if "semantic_rename" in kinds:
