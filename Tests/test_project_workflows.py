@@ -214,3 +214,51 @@ def test_folder_is_not_file(tmp_path):
     folder.mkdir()
     assert "carpeta" in ui.describe_file(folder)
     assert "no existe" in ui.describe_file(tmp_path / "missing.html")
+
+
+def test_edit_last_page_from_unrelated_project(window, monkeypatch, tmp_path):
+    _, w = window
+    desktop = tmp_path / "external"
+    desktop.mkdir()
+    monkeypatch.setattr(Documents.QStandardPaths, "writableLocation", lambda _: str(desktop))
+    html = "<html><head><style>p{color:red}</style></head><body><p>Calendario</p></body></html>"
+    attempts = []
+    def chat(messages, *args, **kw):
+        if kw.get("document"):
+            return dict(content=html, _ollama={})
+        assert kw["schema"] == Documents.EDIT_SCHEMA
+        assert html in messages[1]["content"]
+        attempts.append(1)
+        if len(attempts) == 1:
+            return dict(edits=[dict(old_text="missing", new_text="x")])
+        return dict(summary="Añadí eventos", edits=[dict(old_text="Calendario", new_text="Calendario de eventos")])
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, "Deja en mi escritorio un archivo .html con un calendario")
+    target = desktop / "calendario.html"
+    assert target.read_text() == html
+    run_prompt(window, "Ahora puedes hacer que aparezcan los eventos en el")
+    assert target.read_text() == html.replace("Calendario", "Calendario de eventos")
+    assert str(target) in w.conversation[-1]["content"] and len(attempts) == 2
+    w.files.undo(w.history)
+    assert target.read_text() == html
+
+
+def test_edit_file_existing_text_and_concurrent_change(window, monkeypatch):
+    _, w = window
+    target = w.files.working_root / "notes.txt"
+    target.write_text("Old")
+    def chat(*args, **kw):
+        target.write_text("External")
+        return dict(summary="Edit", edits=[dict(old_text="Old", new_text="New")])
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, "Modifica notes.txt para que diga New")
+    assert target.read_text() == "External"
+    assert "cambió" in w.conversation[-1]["content"]
+
+
+def test_edit_intent_is_not_a_check(tmp_path):
+    target = tmp_path / "calendario.html"
+    for request in ("Ahora puedes hacer que aparezcan los feriados de peru en el", "Mejora la web", "Cambia el fondo"):
+        assert Documents.edit_target(request, [], {1: str(target)}, tmp_path) == target
+    for request in ("¿Existe el calendario?", "Ábrelo", "No lo modifiques", "Crea otro archivo"):
+        assert Documents.edit_target(request, [], {1: str(target)}, tmp_path) is None

@@ -958,6 +958,7 @@ class ProjectTaskWorker(QThread):
         self.after_clone = False
         self.compact_documents = False
         self.deliveries = None
+        self.edit_target = None
         self.model_limit = 0
 
     def run(self):
@@ -968,9 +969,19 @@ class ProjectTaskWorker(QThread):
                 from Documents import page_target, generate_page
                 from ProjectRename import requested_brand, prepare_rename
                 if not self.after_clone and not self.ledger:
-                    from Documents import follow_up
-                    action, target, original = follow_up(self.prompt, self.previous, self.deliveries,
-                                                         self.files.working_root, self.requested_paths)
+                    from Documents import follow_up, edit_file, edit_target
+                    editing = self.edit_target or edit_target(self.prompt, self.requested_paths,
+                                                              self.deliveries, self.files.working_root)
+                    if editing:
+                        proposal = edit_file(self, editing)
+                        if proposal:
+                            self.completed.emit(proposal)
+                            return
+                        self.requested_paths = [str(editing)]
+                        self.files.task_scopes = (Path(editing),)
+                        self.edit_target = editing
+                    action, target, original = (None, None, None) if editing else follow_up(
+                        self.prompt, self.previous, self.deliveries, self.files.working_root, self.requested_paths)
                     if action:
                         target = self.files.require_task_scope(target)
                         if action != "retry" or target.exists():
@@ -1193,6 +1204,11 @@ class ProjectTaskWorker(QThread):
                         "If you cannot prepare a safe operation, reply with kind=reply, explain the limitation, and use an empty changes array."
                     )
                     messages.append({"role": "user", "content": f"Validation failed ({exc.code}). {guidance}"})
+            if self.edit_target and (result.get("kind") != "proposal" or any(
+                    item.get("operation") not in {"replace", "patch", "edit_symbol", "structural_replace"}
+                    or self.files.require_task_scope(item.get("path", "")) != self.edit_target
+                    for item in result["changes"])):
+                raise FileAccessError(f"No recibí una edición válida de `{self.edit_target}`. No cambié el archivo.")
             if self.read_only and (result["kind"] != "reply" or result["changes"]):
                 raise FileAccessError("Background tasks are read-only. No changes applied.")
             metadata = result.get("_ollama", {})
@@ -2700,6 +2716,15 @@ class ChatWindow(QMainWindow):
             entry = versions.get(msg.get("version_id"))
             if entry and (path := entry.get("validation", {}).get("document")):
                 self.worker.deliveries[user_index] = path
+            elif entry:
+                files = [item["path"] for item in entry.get("after", []) if item.get("sha256")]
+                if len(files) == 1:
+                    self.worker.deliveries[user_index] = files[0]
+                else:
+                    self.worker.deliveries.clear()
+        if not checkouts and not creation:
+            from Documents import edit_target
+            self.worker.edit_target = edit_target(prompt, paths, self.worker.deliveries, self.files.working_root)
         self.worker.after_clone = bool(checkouts)
         self.worker.compact_documents = self._inference_profile()[1]
         self.worker.model_limit = self.model_limit
@@ -2707,7 +2732,7 @@ class ChatWindow(QMainWindow):
         self.client.on_thinking = self.worker.thinking_chunk.emit if self.show_local_thinking else None
         self.worker.task_store = (self.workspace, self.chat["id"])
         from ProjectRename import requested_brand
-        if self.chunk_tasks and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
+        if self.chunk_tasks and not self.worker.edit_target and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
             if not scopes:
                 scopes = [self.files.working_root]
@@ -3300,6 +3325,9 @@ class ChatWindow(QMainWindow):
             self._set_final(detail)
         if report.get("document"):
             self._set_final(f"Guardé el HTML y validé su estructura en `{report['document']}`. Puedes pedirme que lo abra.")
+        if report.get("edited_file"):
+            self._set_final(f"Actualicé y verifiqué `{report['edited_file']}`.\n\n{report['edit_summary']}\n\n"
+                            f"Reemplazos aplicados: {report['replacements']}. Guardé la versión anterior en Versions.")
         if report.get("reference_review"):
             self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")
