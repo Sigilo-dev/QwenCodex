@@ -13,6 +13,11 @@ from PySide6.QtCore import QThread, Signal
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
+def expanded_context(current, model_limit=0):
+    ceiling = min(model_limit or 32768, 32768)
+    return max(current, min(ceiling, max(16384, current * 2)))
+
+
 class OllamaError(RuntimeError):
     pass
 
@@ -24,8 +29,18 @@ class OllamaResponseError(OllamaError):
         self.partial_text = partial_text
 
 
-class _DraftRejected(Exception):
+class _OptionRejected(Exception):
     pass
+
+
+def _rejected_option(detail, body):
+    lowered = detail.casefold()
+    if (body["think"] and ("think" in lowered or "reasoning" in lowered)
+            and any(word in lowered for word in ("not support", "unsupported", "unknown", "not available"))):
+        return "think"
+    if "draft_num_predict" in body["options"] and _draft_option_rejected(detail):
+        return "draft_num_predict"
+    return None
 
 
 def _draft_option_rejected(detail: str) -> bool:
@@ -44,7 +59,9 @@ class OllamaClient:
         self.active_context = 0
         self.model_limits = {}
         self.mtp_enabled = False
+        self.on_thinking: Callable[[str], None] | None = None
         self._mtp_unavailable = set()
+        self._thinking_unavailable = set()
 
     def model_context(self, model):
         if model not in self.model_limits:
@@ -110,31 +127,37 @@ class OllamaClient:
             "messages": messages,
             "stream": True,
             "format": schema or "json",
-            "think": False,
+            "think": self.on_thinking is not None and model not in self._thinking_unavailable,
             "options": {
                 "temperature": 0.15,
                 "num_ctx": num_ctx,
-                "num_predict": max(512, min(4096, num_ctx // 2)),
+                "num_predict": max(512, min(12288, num_ctx // 2)),
             },
             "keep_alive": "5m",
         }
         if document:
             body.pop("format")
-            body["options"]["num_predict"] = max(512, min(12000, num_ctx - 1536))
+            body["options"]["num_predict"] = max(512, min(18432, num_ctx - 1536))
         attempted = self.mtp_enabled and model not in self._mtp_unavailable
         if attempted:
             body["options"]["draft_num_predict"] = 3
-        try:
-            return self._collect_chat(body, on_text, on_progress, document,
-                                      "requested" if attempted else "fallback" if self.mtp_enabled else "off")
-        except _DraftRejected:
-            self._mtp_unavailable.add(model)
-            del body["options"]["draft_num_predict"]
-            if self.cancelled.is_set():
-                raise OllamaError("Solicitud detenida por el usuario.")
-            if on_progress:
-                on_progress("Ollama rechazó MTP. Continuando con la configuración estándar…")
-            return self._collect_chat(body, on_text, on_progress, document, "fallback")
+        while True:
+            mtp = "requested" if "draft_num_predict" in body["options"] else "fallback" if self.mtp_enabled else "off"
+            try:
+                return self._collect_chat(body, on_text, on_progress, document, mtp)
+            except _OptionRejected as exc:
+                if self.cancelled.is_set():
+                    raise OllamaError("Solicitud detenida por el usuario.")
+                if exc.args[0] == "think":
+                    self._thinking_unavailable.add(model)
+                    body["think"] = False
+                    notice = "Este modelo no ofrece razonamiento separado. Continuando con la tarea…"
+                else:
+                    self._mtp_unavailable.add(model)
+                    del body["options"]["draft_num_predict"]
+                    notice = "Ollama rechazó MTP. Continuando con la configuración estándar…"
+                if on_progress:
+                    on_progress(notice)
 
     def _collect_chat(self, body, on_text, on_progress, document, mtp):
         request = urllib.request.Request(
@@ -151,6 +174,14 @@ class OllamaClient:
         next_text_update = 0.0
         started = time.monotonic()
         first_content_ms = None
+        next_thinking_update = 0.0
+        thinking_batch = []
+        thinking_chars = 0
+
+        def flush_thinking():
+            if body["think"] and thinking_batch and self.on_thinking:
+                self.on_thinking("".join(thinking_batch))
+                thinking_batch.clear()
 
         def show_text(raw):
             nonlocal last_displayed
@@ -167,8 +198,9 @@ class OllamaClient:
         except urllib.error.HTTPError as exc:
             with exc:
                 detail = exc.read(800).decode("utf-8", errors="replace")
-            if mtp == "requested" and exc.code in {400, 422, 500} and _draft_option_rejected(detail):
-                raise _DraftRejected from exc
+            option = _rejected_option(detail, body) if exc.code in {400, 422, 500} else None
+            if option:
+                raise _OptionRejected(option) from exc
             raise OllamaError(f"Ollama devolvió HTTP {exc.code}: {detail}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise OllamaError(
@@ -191,10 +223,21 @@ class OllamaClient:
                         raise OllamaError("Ollama envió una respuesta de streaming no válida.") from exc
                     if event.get("error"):
                         detail = str(event["error"])
-                        if mtp == "requested" and not pieces and _draft_option_rejected(detail):
-                            raise _DraftRejected
+                        option = _rejected_option(detail, body) if not pieces and not thinking_chars else None
+                        if option:
+                            raise _OptionRejected(option)
                         raise OllamaError(detail)
                     message = event.get("message") or {}
+                    thinking = message.get("thinking")
+                    if body["think"] and isinstance(thinking, str) and thinking:
+                        thinking_chars += len(thinking)
+                        thinking_batch.append(thinking)
+                        now = time.monotonic()
+                        if now >= next_thinking_update:
+                            flush_thinking()
+                            if on_progress and next_thinking_update == 0:
+                                on_progress("Qwen está razonando…")
+                            next_thinking_update = now + 0.15
                     content = message.get("content", "")
                     if content:
                         if first_content_ms is None:
@@ -224,18 +267,20 @@ class OllamaClient:
 
         if self.cancelled.is_set():
             raise OllamaError("Solicitud detenida por el usuario.")
+        flush_thinking()
         raw_text = "".join(pieces).strip()
         show_text(raw_text)
         metrics = ("done_reason", "eval_count", "prompt_eval_count", "total_duration",
                    "load_duration", "prompt_eval_duration", "eval_duration")
         metadata = {key: (final_event or {}).get(key) for key in metrics}
         metadata.update(response_chars=len(raw_text), requested_context=body["options"]["num_ctx"],
-                        mtp=mtp, first_content_ms=first_content_ms)
+                        mtp=mtp, first_content_ms=first_content_ms,
+                        thinking_chars=thinking_chars, output_budget=body["options"]["num_predict"])
         if final_event is None:
             raise OllamaResponseError("La conexión terminó antes de completar la propuesta. No se aplicaron cambios.", "incomplete_stream", metadata)
         if final_event.get("done_reason") == "length":
             raise OllamaResponseError(
-                f"La respuesta alcanzó el límite de salida ({body['options']['num_predict']} tokens) y quedó incompleta. Reduce el lote o usa un reemplazo masivo. No se aplicaron cambios.",
+                f"La respuesta alcanzó el límite de salida ({body['options']['num_predict']} tokens) y quedó incompleta. La respuesta parcial no se aplicó.",
                 "output_limit", metadata, partial_text=raw_text if document else "",
             )
         if not raw_text:

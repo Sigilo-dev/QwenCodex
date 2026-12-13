@@ -7,7 +7,7 @@ import re
 
 from PySide6.QtCore import QStandardPaths
 from FileOperations import FileAccessError
-from OllamaClient import OllamaResponseError
+from OllamaClient import OllamaResponseError, expanded_context
 from RepositoryIntelligence import analyze, parse_code, walk
 
 
@@ -333,12 +333,12 @@ def recover_page(error, prompt):
     return validate_page(text[:boundary], prompt)
 
 
-def request_page(worker, target, messages, attempt):
+def request_page(worker, target, messages, attempt, context=None):
     if worker.isInterruptionRequested():
         raise FileAccessError("Cancelado.")
     worker.progress.emit(f"Generando {target.name} · intento {attempt}/2")
     try:
-        response = worker.client.chat(messages, worker.model, worker.context_tokens, document=True,
+        response = worker.client.chat(messages, worker.model, context or worker.context_tokens, document=True,
                                       on_progress=worker.progress.emit)
     except OllamaResponseError as error:
         worker.diagnostic.emit(dict(error.metadata, code=error.code, attempt=attempt))
@@ -378,8 +378,17 @@ def generate_page(worker, target):
     messages = [{"role": "system", "content": guidance},
                 {"role": "user", "content": worker.prompt}]
     retry = None
+    initial_context = worker.context_tokens
+    # A page with several controls can fill the small window before closing its HTML.
+    if (initial_context < 16384 and re.search(
+            r"(?i)\b(?:agenda\w*|reservas?|calendarios?|formularios?|booking|calendar|appointment)\b",
+            worker.prompt)):
+        initial_context = expanded_context(initial_context, getattr(worker, "model_limit", 0))
+        if initial_context > worker.context_tokens:
+            worker.progress.emit(f"Preparando una interfaz interactiva con {initial_context:,} tokens; Ollama puede usar RAM.")
+    retry_context = initial_context
     try:
-        raw, metadata = request_page(worker, target, messages, 1)
+        raw, metadata = request_page(worker, target, messages, 1, initial_context)
         html = validate_page(raw, worker.prompt)
     except OllamaResponseError as error:
         if error.code != "output_limit":
@@ -392,6 +401,9 @@ def generate_page(worker, target):
             html = None
         if html is None:
             retry = TRUNCATION_GUIDANCE
+            retry_context = expanded_context(initial_context, getattr(worker, "model_limit", 0))
+            if retry_context > initial_context:
+                worker.progress.emit(f"Salida incompleta. Ampliando contexto a {retry_context:,}; Ollama puede usar RAM.")
         metadata = error.metadata
     except PageValidationError as error:
         worker.diagnostic.emit(dict(metadata, code=error.code, attempt=1))
@@ -404,7 +416,7 @@ def generate_page(worker, target):
     if retry is not None:
         messages[0] = {"role": "system", "content": guidance + "\n" + retry}
         try:
-            raw, metadata = request_page(worker, target, messages, 2)
+            raw, metadata = request_page(worker, target, messages, 2, retry_context)
         except OllamaResponseError as error:
             html = recover_page(error, worker.prompt)
             if html is None:

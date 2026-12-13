@@ -122,3 +122,46 @@ def test_invalid_patch_is_repaired_once(window, monkeypatch):
     run_prompt(window, "Edit demo.txt")
     assert target.read_text() == "updated"
     assert len(w.history.entries) == 1
+
+
+def test_workspace_rename_keeps_framework_exports_and_package_references(tmp_path):
+    import json
+
+    root = tmp_path / "alpha"
+    library = root / "packages" / "alpha"
+    app = root / "apps" / "www"
+    page = app / "app" / "page.tsx"
+    page.parent.mkdir(parents=True)
+    library.mkdir(parents=True)
+    (root / "package.json").write_text('{"name":"alpha-monorepo","scripts":{"build":"pnpm --filter alpha build"}}')
+    (library / "package.json").write_text('{"name":"alpha"}')
+    (app / "package.json").write_text('{"name":"www","dependencies":{"alpha":"workspace:*"}}')
+    (root / "pnpm-lock.yaml").write_text("importers:\n  apps/www:\n    dependencies:\n      alpha:\n        specifier: workspace:*\n")
+    (library / "index.ts").write_text("export function render(){return 'content'}")
+    page.write_text('import {render} from "alpha"; export function generateMetadata(){return {title: render()}}')
+    worker = app / "worker.ts"
+    worker.write_text('export async function loadWorker(){return import("alpha/worker")}')
+    registry = app / "registry.mjs"
+    registry.write_text('const spec = "original"; const dependencies = new Set();\n'
+                        'if (spec.startsWith("alpha")) dependencies.add(' + chr(96)
+                        + 'alpha@^' + chr(36) + '{version}' + chr(96) + ');\n'
+                        '// import("alpha")\nconst brandLabel = "alpha";')
+    files = FileOperations()
+    files.set_working_root(root)
+    history = ChangeHistory(tmp_path / "versions")
+    plan = prepare_rename(files, root, "bend-photo", lambda _: None, lambda: False)
+    files.apply_changes(plan, history)
+
+    assert json.loads((library / "package.json").read_text())["name"] == "bend-photo"
+    assert json.loads((root / "package.json").read_text())["scripts"]["build"] == "pnpm --filter bend-photo build"
+    assert '"bend-photo":"workspace:*"' in (app / "package.json").read_text()
+    assert "\n      bend-photo:\n" in (root / "pnpm-lock.yaml").read_text()
+    assert "bendPhotoRender as render" in (library / "index.ts").read_text()
+    assert 'import {render} from "bend-photo"' in page.read_text()
+    assert "bendPhotoGenerateMetadata as generateMetadata" in page.read_text()
+    assert "export function bendPhotoGenerateMetadata" not in page.read_text()
+    assert 'import("bend-photo/worker")' in worker.read_text()
+    assert 'spec.startsWith("bend-photo")' in registry.read_text()
+    assert 'bend-photo@^' in registry.read_text()
+    assert '// import("alpha")' in registry.read_text() and 'brandLabel = "alpha"' in registry.read_text()
+    assert requested_brand("Renombra todas las funciones con prefijo bend-photo sin romper referencias.") == "bend-photo"

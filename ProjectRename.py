@@ -14,7 +14,8 @@ def requested_brand(prompt):
         return None
     if (not re.search(r"(?i)\b(?:todas?\s+(?:las\s+)?s?funcio(?:nes|ens)|all\s+(?:the\s+)?functions)\b", prompt)
             or not re.search(r"(?i)renombr|cambi\w*.{0,50}nombre|prefij|rename|prefix", prompt)
-            or re.search(r"(?i)\b(?:no|sin|evita|never|without|don't|not|excepto|except)\b", prompt)):
+            or re.search(r"(?i)\b(?:no|sin|evita|never|without|don't|not)\s+(?:renombr\w*|cambi\w*|rename|renaming|prefix)\b", prompt)
+            or re.search(r"(?i)\b(?:excepto|except)\b", prompt)):
         return None
     unquoted = re.search(r"(?i)\b(?:prefijo|prefix|nombre|llame|name it|fork|como)\s+(?:de\s+)?([a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)\b", prompt)
     if unquoted:
@@ -84,20 +85,21 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True)
             sources[rel] = text
     if not sources:
         return None
-    for name, base in packages.items():
-        aliases[name] = [f"{base}/src/index", f"{base}/index"]
-        aliases[name+"/*"] = [f"{base}/src/*", f"{base}/*"]
-    progress(f"2/3 · Resolviendo símbolos en {len(sources)} archivos de JavaScript y TypeScript…")
-    result = compile_map(dict(files=sources, brand=brand, paths=aliases), cancelled)
     old = next((name for name in packages if name == root.name.lower()), None)
     if not old:
-        old = next((n for n in packages if n+"-monorepo" in packages), None)
+        old = next((name for name in packages if name + "-monorepo" in packages), None)
     if not old and len(packages) == 1:
         old = next(iter(packages))
-    if not rename_package or old == brand or brand+'-monorepo' in packages:
+    if not rename_package or old == brand:
         old = None
-    if old and brand in packages:
+    if old and (brand in packages or brand + "-monorepo" in packages):
         raise FileAccessError("Ya hay otro paquete con ese nombre en el proyecto.")
+    for name, base in packages.items():
+        aliases.setdefault(name, [f"{base}/src/index", f"{base}/index"])
+        aliases.setdefault(name + "/*", [f"{base}/src/*", f"{base}/*"])
+    progress(f"2/3 · Resolviendo símbolos en {len(sources)} archivos de JavaScript y TypeScript…")
+    package_rename = {"old": old, "replacement": brand} if old else None
+    result = compile_map(dict(files=sources, brand=brand, paths=aliases, packageRename=package_rename), cancelled)
     progress(f"3/3 · Validando {result['renamed']} funciones y sus referencias…")
     before, after = {}, {}
     for path, data in raw.items():
@@ -114,9 +116,6 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True)
                 updated = re.sub(r'(--filter\s+)'+key+r'(?=\s|")', r"\g<1>"+brand, updated)
             elif path.name == "pnpm-lock.yaml":
                 updated = re.sub(r"(?m)^([ ]{6})"+key+r":(?=\s*$)", r"\g<1>"+brand+":", updated)
-            elif rel in sources:
-                updated = re.sub(r"""(\b(?:from\s+|import\s*(?:\(\s*)?|require\(\s*)["'])"""+key+r"""(?=/|["'])""",
-                                 r"\g<1>"+brand, updated)
         if updated != original.text:
             before[path], after[path] = data, updated.encode(original.encoding)
     if not after:
@@ -129,6 +128,7 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True)
     report["syntax_passed"].extend(str(root / p) for p in result["output"])
     report.update(replacements=result["references"], count_kind="symbol locations",
                   renamed=result["renamed"], total=result["total"], skipped=result["skipped"],
+                  skipped_details=result["skippedDetails"],
                   already=result["already"], brand=brand, package=bool(old), scanned=len(sources))
     return PreparedChanges(before, after, {p: sha256(v) for p,v in raw.items()},
                            files._make_diffs(before, after), f"Rename functions · {brand}", bulk=True,

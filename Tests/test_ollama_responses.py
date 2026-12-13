@@ -311,3 +311,33 @@ def test_cancel_during_response_read_reports_a_stopped_request():
     with pytest.raises(OllamaError, match="detenida por el usuario"):
         client.chat([], "local", 8192, document=True)
     assert client.response is None
+
+
+
+def test_local_thinking_is_delivered_separately_and_not_saved():
+    client = client_with('{"message":"OK"}')
+    traces = []
+    client.on_thinking = traces.append
+    result = client.chat([], "local", 16384)
+    assert client.opener.body["think"] is True
+    assert client.opener.body["options"]["num_predict"] == 8192
+    assert traces == ["private reasoning must not be displayed"]
+    assert "private reasoning" not in str(result)
+
+
+def test_thinking_rejection_falls_back_before_generating():
+    client = client_with('{"message":"OK"}')
+    original = client.opener.open
+    calls = []
+
+    def opened(request, timeout):
+        thinking = json.loads(request.data)["think"]
+        calls.append(thinking)
+        if thinking:
+            return Response([{"error": "model does not support thinking"}])
+        return original(request, timeout)
+
+    client.opener.open = opened
+    client.on_thinking = lambda text: pytest.fail("No thinking output was expected.")
+    assert client.chat([], "local", 8192)["message"] == "OK"
+    assert calls == [True, False]

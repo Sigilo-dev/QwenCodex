@@ -40,7 +40,7 @@ from GitHubClone import (
     extract_github_repositories,
     parse_clone_proposal, verified_checkout,
 )
-from OllamaClient import OllamaClient, OllamaStatusWorker, OllamaResponseError
+from OllamaClient import OllamaClient, OllamaStatusWorker, OllamaResponseError, expanded_context
 from Workspace import Workspace, MODEL, needs_approval, installation_dir
 from TaskLedger import TaskLedger, TaskBlockWorker
 
@@ -362,6 +362,34 @@ class MessageWidget(QFrame):
         self.browser = MarkdownBrowser(self)
         layout.addWidget(self.browser)
         self.browser.set_message(text)
+        self.thinking_view = None
+
+    def append_thinking(self, text: str):
+        if self.thinking_view is None:
+            button = QToolButton()
+            button.setText("Razonamiento del modelo local")
+            button.setCheckable(True)
+            button.setChecked(True)
+            view = QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setFixedHeight(145)
+            view.setMaximumBlockCount(240)
+            button.toggled.connect(view.setVisible)
+            self.layout().insertWidget(2, button)
+            self.layout().insertWidget(3, view)
+            self.thinking_view = view
+            self.adjustSize()
+        view = self.thinking_view
+        cursor = view.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(text)
+        if view.document().characterCount() > 28000:
+            cursor.setPosition(0)
+            cursor.setPosition(view.document().characterCount() - 25000, cursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+            cursor.movePosition(cursor.MoveOperation.End)
+        view.setTextCursor(cursor)
+        view.ensureCursorVisible()
 
     def set_activity(self, text: str):
         self.activity.setText(text)
@@ -519,6 +547,10 @@ class SettingsDialog(FloatingDialog):
         self.compact_documents_check.setChecked(compact)
         self.compact_documents_check.setToolTip("Use shorter instructions for single-file HTML pages. Validation and file permissions still apply.")
         form.addRow(self.compact_documents_check)
+        self.thinking_check = QCheckBox("Show local model reasoning")
+        self.thinking_check.setChecked(getattr(parent, "show_local_thinking", True))
+        self.thinking_check.setToolTip("Stream Ollama's thinking output in this window. It can take longer and is not saved in chat history.")
+        form.addRow(self.thinking_check)
         self.chunks_check = QCheckBox("Inventory functions before code tasks")
         self.chunks_check.setChecked(chunk_tasks)
         form.addRow(self.chunks_check)
@@ -873,6 +905,7 @@ class DiffPreviewPanel(QFrame):
 
 class ProjectTaskWorker(QThread):
     text_chunk = Signal(str)
+    thinking_chunk = Signal(str)
     completed = Signal(dict)
     failed = Signal(str)
     progress = Signal(str)
@@ -893,6 +926,7 @@ class ProjectTaskWorker(QThread):
         self.read_only = False
         self.after_clone = False
         self.compact_documents = False
+        self.model_limit = 0
 
     def run(self):
         try:
@@ -1006,13 +1040,14 @@ class ProjectTaskWorker(QThread):
             guard = InspectionGuard()
             retrieval_remaining = 4
             deferred = []
+            response_context = self.context_tokens
             for attempt in range(2):
                 try:
                     if literal_creation:
                         result = {"kind": "proposal", "message": "Crear el archivo con el contenido solicitado",
                                   "changes": [creation.as_change()]}
                     else:
-                        result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit,
+                        result = self.client.chat(messages, self.model, response_context, self.text_chunk.emit,
                                                   schema=response_schema, on_progress=self.progress.emit)
                     for retrieval_round in range(retrieval_remaining):
                         if result.get("kind") != "inspect":
@@ -1037,7 +1072,7 @@ class ProjectTaskWorker(QThread):
                             schema["properties"]["kind"]["enum"] = ["reply"]
                             schema["properties"]["changes"]["maxItems"] = 0
                             messages[-1]["content"] += "\nInspection limit or repeated evidence. Explain the blocker and next concrete step. No further tools or edits."
-                        result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit, schema=schema, on_progress=self.progress.emit)
+                        result = self.client.chat(messages, self.model, response_context, self.text_chunk.emit, schema=schema, on_progress=self.progress.emit)
                         if stalled:
                             if result.get("kind") != "reply" or result.get("changes"):
                                 raise FileAccessError("Repeated inspection or exhausted tool budget. No edits applied. Narrow the path or query.")
@@ -1083,7 +1118,11 @@ class ProjectTaskWorker(QThread):
                     if attempt or self.isInterruptionRequested() or not retrieval_remaining:
                         raise
                     self.reset_text.emit()
-                    self.progress.emit("The proposal was incomplete or invalid. Retrying with a compact format (1/1)…")
+                    if exc.code == "output_limit":
+                        response_context = expanded_context(response_context, self.model_limit)
+                        self.progress.emit(f"Salida incompleta. Reintentando en {response_context:,} tokens; Ollama puede usar RAM.")
+                    else:
+                        self.progress.emit("The proposal was incomplete or invalid. Retrying with a compact format (1/1)…")
                     guidance = ("Return one create operation for the original requested file path with its new_text. "
                                 "A directory or a different file does not satisfy this request.") if creation else (
                         "Provide new_text for every create operation. Return only the requested schema, a brief message, "
@@ -1267,6 +1306,7 @@ class ChatWindow(QMainWindow):
         self.context_turns = int(self.workspace.state.get("settings", {}).get("context_turns", 8))
         self.context_tokens = int(self.workspace.state.get("settings", {}).get("context_tokens", 8192))
         self.model_limit = 0
+        self.show_local_thinking = bool(self.workspace.state.get("settings", {}).get("show_local_thinking", True))
         self.active_context = 0
         self._remaining_batches = []
         self._batch_success = False
@@ -2590,6 +2630,9 @@ class ChatWindow(QMainWindow):
                                         self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
         self.worker.after_clone = bool(checkouts)
         self.worker.compact_documents = self._inference_profile()[1]
+        self.worker.model_limit = self.model_limit
+        self.worker.thinking_chunk.connect(self._append_local_thinking)
+        self.client.on_thinking = self.worker.thinking_chunk.emit if self.show_local_thinking else None
         self.worker.task_store = (self.workspace, self.chat["id"])
         from ProjectRename import requested_brand
         if self.chunk_tasks and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
@@ -2933,6 +2976,10 @@ class ChatWindow(QMainWindow):
             self.current_message.set_text(self._stream_buffer)
             self._scroll_to_bottom()
 
+    def _append_local_thinking(self, text: str):
+        if self.current_message and self._processing and not self.cancelled:
+            self.current_message.append_thinking(text)
+
     def _task_progress(self, text: str):
         self._task_phase = text
         self._refresh_activity()
@@ -3232,6 +3279,7 @@ class ChatWindow(QMainWindow):
 
     def _worker_finished(self):
         finished = self.worker
+        self.client.on_thinking = None
         task_active = self._ledger_running or (self.unit_worker and self.unit_worker.isRunning())
         if not self._pending_change and not task_active and self.change_worker is None:
             self._set_processing(False)
@@ -3304,7 +3352,9 @@ class ChatWindow(QMainWindow):
         self._set_inference_profile(dialog.mtp_check.isChecked(), dialog.compact_documents_check.isChecked())
         self.files.repository_enabled = dialog.repository_check.isChecked()
         self.files.repository_budget = dialog.map_budget.value() * 2
-        self.workspace.state.setdefault("settings", {}).update(context_turns=self.context_turns, context_tokens=self.context_tokens, chunk_tasks=self.chunk_tasks)
+        self.show_local_thinking = dialog.thinking_check.isChecked()
+        self.workspace.state.setdefault("settings", {}).update(context_turns=self.context_turns, context_tokens=self.context_tokens, chunk_tasks=self.chunk_tasks,
+                                                               show_local_thinking=self.show_local_thinking)
         self.workspace.state["settings"].update(repository_intelligence=self.files.repository_enabled, map_tokens=dialog.map_budget.value(), allow_lsp=dialog.lsp_check.isChecked())
         self.workspace.save()
         self._render_context()
@@ -3357,8 +3407,10 @@ class ChatWindow(QMainWindow):
         self.status_worker.start()
 
     def _show_placement(self, label, detail):
-        self.model_label.setText("DeepSeek 9B Q5_K_M" + (f" · {label}" if label else ""))
-        self.model_label.setToolTip(detail)
+        via_ram = label == "CPU" or label.startswith("GPU ") and label != "GPU 100%"
+        visible = f"{label} · usa RAM" if via_ram else label
+        self.model_label.setText("DeepSeek 9B Q5_K_M" + (f" · {visible}" if visible else ""))
+        self.model_label.setToolTip(detail + ("\nOllama mantiene parte o todo el modelo en RAM. La generación puede ser más lenta." if via_ram else ""))
 
     def _update_status(self, online: bool, models: list):
         if not online or self.model not in models:

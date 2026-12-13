@@ -43,6 +43,7 @@ class Worker:
         self.model = "synthetic"
         self.context_tokens = 8192
         self.calls = []
+        self.contexts = []
         self.events = []
         self.diagnostics = []
         self.progress = SimpleNamespace(emit=self.events.append)
@@ -51,7 +52,8 @@ class Worker:
         self.cancelled = False
 
     def chat(self, messages, model, context_tokens, *, document, on_progress):
-        assert (model, context_tokens, document) == ("synthetic", 8192, True)
+        assert model == "synthetic" and document
+        self.contexts.append(context_tokens)
         self.calls.append([message.copy() for message in messages])
         response = next(self.responses)
         if isinstance(response, Exception):
@@ -98,6 +100,8 @@ def test_length_does_not_salvage_multiple_or_incomplete_pages(partial):
     assert len(worker.calls) == 2
     assert worker.calls[1][1] == worker.calls[0][1]
     assert Documents.TRUNCATION_GUIDANCE in worker.calls[1][0]["content"]
+    assert worker.contexts == [8192, 16384]
+    assert any("puede usar RAM" in text for text in worker.events)
 
 
 def test_length_recovery_ignores_html_closure_inside_javascript():
@@ -201,3 +205,11 @@ def test_abort_between_response_and_validation(response):
     with pytest.raises(FileAccessError, match="Cancelado"):
         Documents.generate_page(worker, Path("gush.html"))
     assert all(row["code"] != "complete" for row in worker.diagnostics)
+
+
+
+def test_booking_starts_with_larger_window_and_escalates_only_once():
+    worker = Worker([limit("<html>"), PLAIN_PAGE],
+                    "Crea una página web con una interfaz de agendado de citas.")
+    Documents.generate_page(worker, Path("agenda.html"))
+    assert worker.contexts == [16384, 32768]
