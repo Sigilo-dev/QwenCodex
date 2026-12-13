@@ -228,3 +228,31 @@ QScrollBar:vertical {width:7px; margin:0;}
     width:15px; height:15px; border:1px solid #898989; border-radius:4px; margin-right:6px;
 }
 #toolCard QListWidget::indicator:checked { background:#6aa9ff; border-color:#6aa9ff; }
+
+QFrame#modalShade { background:rgba(0,0,0,42); border:0; }
+#modalScroll, #modalViewport, #floatingAppDialog { background:transparent; border:0; }
+#floatingAppDialog #floatingDialogSurface { background:#2c2c2c; border:1px solid #303030; border-radius:27px; }
+#floatingDialogSurface QLabel, #floatingDialogSurface QCheckBox { background:transparent; font-size:12pt; }
+#floatingDialogSurface #floatingDialogTitle { font-size:19pt; font-weight:600; color:#f2f2f2; }
+#floatingDialogSurface #floatingDialogCloseButton { font-size:16pt; color:#cecece; }
+#floatingDialogSurface QPushButton { font-size:12pt; border-radius:12px; padding:7px 14px; }
+#floatingDialogSurface QLineEdit { border:1px solid #484848; background:#2c2c2c; border-radius:10px; padding:8px; font-size:12pt; }
+#floatingDialogSurface QLineEdit:focus { border-color:#299fff; }
+#floatingDialogSurface QLineEdit#projectName { padding:0; border-radius:17px; font-size:13pt; }
+#floatingDialogSurface #nameDivider { background:#414141; border:none; }
+#floatingDialogSurface #sourcePanel { background:transparent; border:1px solid #414141; border-radius:14px; }
+#floatingDialogSurface #sourceHeading { font-size:13pt; font-weight:600; padding-top:4px; }
+#floatingDialogSurface #sourceHint { background:transparent; color:#c5c5c5; border:none; font-size:13pt; }
+#floatingDialogSurface #sourceAdd { background:#383838; border:none; font-size:13pt; border-radius:15px; padding:4px 14px; }
+#floatingDialogSurface #sourceAdd:hover { background:#484848; }
+#floatingDialogSurface #modalCancel { background:transparent; border:0; color:#a8a8a8; padding:8px 26px; font-size:13pt; }
+#floatingDialogSurface #modalCancel:hover { background:#373737; color:#ededed; }
+#floatingDialogSurface #modalPrimary { background:#f2f2f2; color:#202020; font-size:13pt; padding:9px 22px; border:0; }
+#floatingDialogSurface #modalPrimary:hover { background:#e1e1e1; }
+#floatingDialogSurface #projectError { color:#ff958c; }
+#floatingDialogSurface QFileDialog, #floatingDialogSurface QDialogButtonBox { background:transparent; border:0; }
+#floatingDialogSurface QFileDialog QToolButton { background:transparent; border:none; border-radius:8px; padding:6px; }
+#floatingDialogSurface QFileDialog QToolButton:hover { background:#414141; }
+#floatingDialogSurface QFileDialog QAbstractItemView { border:none; border-radius:9px; padding:4px; font-size:11pt; }
+#floatingDialogSurface QFileDialog QHeaderView::section { background:#343434; border:none; padding:6px; }
+#floatingDialogSurface QFileDialog QComboBox { background:#343434; border:1px solid #424242; border-radius:9px; }

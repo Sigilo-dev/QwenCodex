@@ -10,6 +10,8 @@ import time
 import copy
 import threading
 from datetime import datetime
+from Overlays import (FloatingDialog, CreateProject, MessageBox as QMessageBox,
+                      FileDialog as QFileDialog, InputDialog as QInputDialog)
 from Navigation import Navigation
 from Voice import Dictation
 from pathlib import Path
@@ -23,12 +25,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QAbstractScrollArea, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QApplication, QAbstractScrollArea, QDialog, QDialogButtonBox, QFormLayout,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
     QPushButton, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QTextBrowser,
     QListWidget, QListWidgetItem, QComboBox, QCheckBox,
     QToolButton, QVBoxLayout, QWidget,
-    QSizeGrip, QInputDialog, QStackedWidget,
+    QSizeGrip, QStackedWidget,
 )
 
 from ChangeHistory import ChangeHistory
@@ -525,45 +527,6 @@ class Composer(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
-class FloatingDialog(QDialog):
-    """Frameless, rounded dialog surface shared by application popovers."""
-
-    def __init__(self, title: str, icon: str, parent=None, size: tuple[int, int] | None = None):
-        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
-        self.setObjectName("floatingAppDialog")
-        self.setWindowTitle(title)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        if size:
-            self.resize(*size)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        surface = QFrame(self)
-        surface.setObjectName("floatingDialogSurface")
-        outer.addWidget(surface)
-        surface_layout = QVBoxLayout(surface)
-        surface_layout.setContentsMargins(14, 10, 14, 14)
-        surface_layout.setSpacing(8)
-        header = QHBoxLayout()
-        icon_label = QLabel()
-        icon_label.setPixmap(line_icon(icon).pixmap(17, 17))
-        header.addWidget(icon_label)
-        title_label = QLabel(title)
-        title_label.setObjectName("floatingDialogTitle")
-        header.addWidget(title_label, 1)
-        close = QToolButton()
-        close.setObjectName("floatingDialogCloseButton")
-        close.setIcon(line_icon("x"))
-        close.setIconSize(QSize(17, 17))
-        close.setToolTip("Close")
-        close.clicked.connect(self.reject)
-        header.addWidget(close)
-        surface_layout.addLayout(header)
-        self.body_layout = QVBoxLayout()
-        self.body_layout.setContentsMargins(0, 0, 0, 0)
-        self.body_layout.setSpacing(9)
-        surface_layout.addLayout(self.body_layout, 1)
-
-
 class SettingsDialog(FloatingDialog):
     def __init__(self, model: str, turns: int, context_tokens: int, parent=None, chunk_tasks=True):
         super().__init__("Context settings", "sliders-horizontal", parent, (410, 500))
@@ -631,7 +594,7 @@ class SettingsDialog(FloatingDialog):
     def _maintain_index(self, files, action):
         if getattr(self, "index_worker", None) and self.index_worker.isRunning():
             return
-        if not files.is_authorized(files.working_root) and not self.parent()._authorize_prompt_paths([str(files.working_root)]):
+        if not files.is_authorized(files.working_root) and not self.owner._authorize_prompt_paths([str(files.working_root)]):
             return
         self.index_worker = RepositoryMaintenanceWorker(files, action, self)
         self.index_worker.progress.connect(self.index_status.setText)
@@ -721,8 +684,8 @@ class AppSettingsDialog(FloatingDialog):
         path = Path(self.projects_path.text())
         try:
             path.mkdir(parents=True, exist_ok=True)
-            if self.parent() and hasattr(self.parent(), "open_path"):
-                self.parent().open_path(str(path))
+            if self.owner and hasattr(self.owner, "open_path"):
+                self.owner.open_path(str(path))
         except OSError as exc:
             QMessageBox.warning(self, "Folder unavailable", str(exc))
 
@@ -2692,20 +2655,13 @@ class ChatWindow(Navigation, QMainWindow):
     def new_project(self):
         if self._busy():
             return
-        name, ok = QInputDialog.getText(self, "New Project", "Folder name")
-        if not ok or not name.strip():
-            return
-        name = name.strip()
-        if name in {".", ".."} or Path(name).name != name or ":" in name:
-            QMessageBox.warning(self, "New Project", "Enter a folder name, not a path.")
-            return
-        path = self.workspace.projects_dir / name
-        try:
-            path.mkdir()
-        except OSError as error:
-            QMessageBox.warning(self, "New Project", str(error))
-            return
-        self.choose_folder(str(path))
+        dialog = CreateProject(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.folded.discard("Projects")
+            self.workspace.state["collapsed_sections"] = sorted(self.folded)
+            self.search.clear()
+            self.archive_mode = False
+            self.choose_folder(str(dialog.paths[0]))
 
     def choose_folder(self, value=None):
         if self._busy():

@@ -4,7 +4,8 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
+from Overlays import MessageBox as QMessageBox
 from PySide6.QtCore import QThread
 
 import ChatWindow as ui

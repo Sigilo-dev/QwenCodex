@@ -3,11 +3,12 @@ import ctypes
 import os
 import shutil
 from pathlib import Path
+from Overlays import MessageBox as QMessageBox, FileDialog as QFileDialog
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt, QRectF, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QToolButton, QHBoxLayout, QVBoxLayout, QFrame, QScrollArea, QWidget,
-                               QLineEdit, QPlainTextEdit, QPushButton, QMessageBox,
-                               QFileDialog, QLabel, QListWidget, QListWidgetItem)
+                               QLineEdit, QPlainTextEdit, QPushButton,
+                               QLabel, QListWidget, QListWidgetItem)
 
 
 class Dial(QToolButton):

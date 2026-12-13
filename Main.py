@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QLockFile
 from PySide6.QtGui import QFontDatabase, QIcon
 from pathlib import Path
-from PySide6.QtWidgets import QMessageBox
+from Overlays import MessageBox as QMessageBox
 
 from ChatWindow import ChatWindow
 from Workspace import Workspace, MODEL, save_json
@@ -51,11 +51,13 @@ def main() -> int:
         lock = QLockFile(str(workspace.root / "app.lock"))
         lock.setStaleLockTime(0)
         if not lock.tryLock(100):
+            app.setStyleSheet(ChatWindow._load_styles())
             QMessageBox.information(None, "Qwen Codex", "Qwen Codex is already open from this installation.")
             return 0
         window = ChatWindow()
     except Exception as exc:
-        QMessageBox.critical(None, "Qwen Codex", f"Could not open local installation storage. Choose a folder where you can write.\n\n{exc}")
+        app.setStyleSheet(ChatWindow._load_styles())
+        QMessageBox.warning(None, "Qwen Codex", f"Could not open local installation storage. Choose a folder where you can write.\n\n{exc}")
         return 1
     if sys.platform == "win32":
         import ctypes

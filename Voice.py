@@ -6,10 +6,11 @@ import wave
 from array import array
 from collections import deque
 from pathlib import Path
+from Overlays import MessageBox as QMessageBox
 
 from PySide6.QtCore import QProcess, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget, QMessageBox
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 
 
 def runtime():

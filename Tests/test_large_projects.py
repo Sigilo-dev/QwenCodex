@@ -261,7 +261,7 @@ def test_full_mode_clones_in_its_selected_scope_without_repeated_approval(tmp_pa
     store = Workspace(tmp_path / "LocalWorkspace")
     monkeypatch.setattr(ui, "Workspace", lambda: store)
     monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
-    monkeypatch.setattr(ui.QMessageBox, "exec", lambda *args: pytest.fail("Unexpected clone approval in full mode"))
+    monkeypatch.setattr(ui.CloneConfirmationDialog, "exec", lambda *args: pytest.fail("Unexpected clone approval in full mode"))
     class Clone(QObject):
         progress = Signal(str)
         finished_cloning = Signal(list, list)

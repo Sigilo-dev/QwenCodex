@@ -8,7 +8,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
+from Overlays import MessageBox as QMessageBox
 
 import ChatWindow as ui
 from Workspace import MODEL, Workspace
@@ -450,6 +451,67 @@ def test_integrated_pages_preserve_draft_and_local_plugins(tmp_path, monkeypatch
     assert window.chat["id"] != key and window.pages.currentIndex() == 0
     if window.repo_page.running():
         window.repo_page.proc.waitForFinished(5000)
+    window.close()
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_project_card_in_window_and_sources(tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import QTimer, QPoint
+    app = app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    window.show()
+    window.composer.setPlainText("preserve")
+    observed = []
+
+    def cancel():
+        shade = window.active_overlay
+        observed.append((shade.card.isWindow(), shade.card.window() is window))
+        QTest.mouseClick(shade, Qt.MouseButton.LeftButton, pos=QPoint(12, 12))
+
+    QTimer.singleShot(0, cancel)
+    window.new_project()
+    assert observed == [(False, True)]
+    assert window.active_overlay is None
+    assert window.composer.toPlainText() == "preserve"
+
+    def create():
+        card = window.active_overlay.card
+        card.name.setText("../invalid")
+        card.create()
+        observed.append(card.error.isVisible())
+        card.name.setText("Calendar")
+        card.create()
+
+    QTimer.singleShot(0, create)
+    window.new_project()
+    assert observed[-1]
+    assert window.files.working_root == store.projects_dir / "Calendar"
+    sources = [tmp_path / "one", tmp_path / "two"]
+    for source in sources:
+        source.mkdir()
+    paths = iter(sources)
+    monkeypatch.setattr(ui.QFileDialog, "getExistingDirectory", lambda *a: str(next(paths)))
+
+    def link():
+        card = window.active_overlay.card
+        card.name.setText("Libraries")
+        card.add_folder()
+        card.add_folder()
+        card.create()
+
+    QTimer.singleShot(0, link)
+    window.new_project()
+    assert window.files.working_root == sources[0]
+    assert Workspace(store.root).state["project_sources"]["Libraries"] == list(map(str, sources))
+    assert not (store.projects_dir / "Libraries").exists()
+    QTimer.singleShot(0, lambda: QTest.keyClick(window.active_overlay.card, Qt.Key.Key_Escape))
+    window.open_settings()
+    assert window.active_overlay is None
     window.close()
     window.deleteLater()
     app.processEvents()

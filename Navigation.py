@@ -1,10 +1,11 @@
 """Chat navigation, local instruction plugins and message actions."""
 from pathlib import Path
+from Overlays import InputDialog, MessageBox as QMessageBox, FileDialog as QFileDialog
 import copy
 
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtCore import Qt, QSize, QTimer, QPoint
-from PySide6.QtWidgets import (QApplication, QLineEdit, QMenu, QFileDialog, QMessageBox, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QLineEdit, QMenu, QHBoxLayout,
                                QListWidgetItem, QToolButton, QFrame, QStyledItemDelegate, QStyle,
                                QStyleOptionViewItem, QLabel, QListWidget, QPushButton)
 from LocalControls import Monitor, RepositoryPage, PluginsPage
@@ -173,7 +174,17 @@ class Navigation:
                 continue
             before = view.count()
             if name == "Projects":
+                grouped = set()
+                for title, folders in self.workspace.state.get("project_sources", {}).items():
+                    if not folders:
+                        continue
+                    grouped.update(folders)
+                    if query in title.casefold() or any(query in folder.casefold() for folder in folders):
+                        current = self.chat.get("project")
+                        row(title, "project", current if current in folders else folders[0], folders)
                 for p in self.workspace.state.get("projects", []):
+                    if p in grouped:
+                        continue
                     if query in p.casefold():
                         row(Path(p).name or p, "project", p)
             else:
@@ -202,6 +213,11 @@ class Navigation:
         elif kind == "project":
             if self._busy():
                 return
+            folders = item.data(ROLE+2) or []
+            if len(folders) > 1:
+                key, ok = InputDialog.getItem(self, item.text(), "Source folder", folders, folders.index(key))
+                if not ok:
+                    return
             if not Path(key).is_dir():
                 QMessageBox.warning(self, "Project", f"Folder not found: {key}")
                 return
