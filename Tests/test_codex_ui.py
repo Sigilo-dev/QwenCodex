@@ -273,3 +273,92 @@ def test_autosave_does_not_replace_a_custom_chat_title(tmp_path, monkeypatch):
     window.close()
     window.deleteLater()
     app_instance().processEvents()
+
+def test_navigation_recency_sections_and_work(tmp_path, monkeypatch):
+    app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    window = ui.ChatWindow()
+    window._add_message("user", "First")
+    reply = window._add_message("assistant", "Done")
+    reply.append_thinking("local trace")
+    reply.finish_work(219)
+    assert reply.work.text() == "Worked for 3m 39s"
+    assert reply.thinking_view.isHidden()
+    reply.work.click()
+    assert not reply.thinking_view.isHidden()
+    window._save_chat()
+    key = window.chat["id"]
+    saved = store.load_chat(key)
+    assert "local trace" not in str(saved)
+    assert saved["messages"][-1]["elapsed"] == 219
+    window.new_chat()
+    window._add_message("user", "Second")
+    window._save_chat()
+    window._load_chat(key)
+    window._save_chat()
+    assert store.load_chat(key)["updated_at"] == saved["updated_at"]
+    assert store.chats()[0]["title"] == "Second"
+    window.flag_chat(key, "pinned")
+    view = window.chats_list
+    assert view.item(1).text() == "First"
+    window.activate_row(view.item(0))
+    assert view.item(1).text() == "Projects"
+    window.flag_chat(key, "archived")
+    assert store.load_chat(key)["archived"]
+    window.show_archive(True)
+    assert view.item(1).text() == "First"
+    window.flag_chat(key, "archived")
+    assert not store.load_chat(key)["archived"]
+    window.close()
+    window.deleteLater()
+    app_instance().processEvents()
+
+
+def test_repository_local_stage_commit_push(tmp_path, monkeypatch):
+    import subprocess
+    import time
+    from LocalControls import RepositoryDialog
+    from PySide6.QtCore import QProcess
+    app = app_instance()
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    window = ui.ChatWindow()
+    repo = tmp_path / "demo"
+    remote = tmp_path / "origin.git"
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+    git("init", "--bare", str(remote))
+    git("init", "-b", "main", str(repo))
+    git("-C", str(repo), "config", "user.name", "Test")
+    git("-C", str(repo), "config", "user.email", "test@example.org")
+    git("-C", str(repo), "config", "commit.gpgsign", "false")
+    git("-C", str(repo), "remote", "add", "origin", str(remote))
+    window.files.working_root = repo / "sub"
+    window.files.working_root.mkdir()
+    (repo / "sub" / "[test] a.txt").write_text("example")
+    dialog = RepositoryDialog(window)
+    def wait():
+        deadline = time.monotonic() + 15
+        while dialog.proc.state() != QProcess.ProcessState.NotRunning:
+            app.processEvents()
+            time.sleep(.01)
+            assert time.monotonic() < deadline
+        assert dialog.proc.exitCode() == 0, dialog.status.toPlainText()
+    wait()
+    assert dialog.files.count() == 1
+    dialog.files.item(0).setCheckState(Qt.CheckState.Checked)
+    dialog.stage()
+    wait()
+    dialog.message.setText("first")
+    dialog.commit()
+    wait()
+    dialog.push()
+    wait()
+    assert git("-C", str(remote), "show", "main:sub/[test] a.txt") == "example"
+    window.close()
+    window.deleteLater()
+    app.processEvents()

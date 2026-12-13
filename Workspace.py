@@ -116,11 +116,12 @@ class Workspace:
             self.save()
         return chat
 
-    def save_chat(self, chat: dict, *, activate=True):
+    def save_chat(self, chat: dict, *, activate=True, touch=True):
         chat_id = chat.get("id", "")
         if not isinstance(chat_id, str) or len(chat_id) != 32 or any(c not in "0123456789abcdef" for c in chat_id):
             raise ValueError("Invalid chat identifier.")
-        chat["updated_at"] = datetime.now(timezone.utc).isoformat()
+        if touch or not chat.get("updated_at"):
+            chat["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_json(self.chats_dir / f"{chat['id']}.json", chat)
         if activate:
             self.state["last_chat"] = chat["id"]
@@ -158,7 +159,7 @@ class Workspace:
         for path in self.chats_dir.glob("*.json"):
             try:
                 chat = self.read_json(path, {})
-                result.append({key: chat.get(key, "") for key in ("id", "title", "project", "updated_at")})
+                result.append({key: chat.get(key, "") for key in ("id", "title", "project", "updated_at", "pinned", "archived")})
             except RuntimeError:
                 continue  # A damaged chat remains on disk; other chats remain available.
         return sorted(result, key=lambda chat: chat["updated_at"], reverse=True)

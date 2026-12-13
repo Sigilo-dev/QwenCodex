@@ -32,6 +32,7 @@ foreach ($qwenVcDll in @('MSVCP140_1.dll','MSVCP140_2.dll')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot ".venv\Lib\site-packages\PySide6\$qwenVcDll") -Destination $qwenBundle -Force
 }
 $qwenCheck = Join-Path $PSScriptRoot 'tools\runtime-check.json'
+& (Join-Path $PSScriptRoot 'PrepareVoice.ps1') -Destination (Join-Path $qwenBundle 'voice')
 $qwenLicenseTarget = Join-Path $PSScriptRoot 'dist\QwenCodex\Licenses'
 New-Item -ItemType Directory -Path $qwenLicenseTarget -Force | Out-Null
 Copy-Item -Path 'Licenses\*.txt' -Destination $qwenLicenseTarget -Force

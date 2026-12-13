@@ -9,6 +9,9 @@ import sys
 import time
 import copy
 import threading
+from datetime import datetime
+from Navigation import Navigation
+from Voice import Dictation
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
@@ -322,18 +325,27 @@ class MarkdownBrowser(QTextBrowser):
     def contextMenuEvent(self, event):
         path = self._decode_path(QUrl(self.anchorAt(event.pos())))
         if not path:
+            if not self.textCursor().hasSelection() and hasattr(self.window(), "message_menu"):
+                self.window().message_menu(self.parentWidget(), event.globalPos())
+                return
             super().contextMenuEvent(event)
             return
         menu = QMenu(self)
         open_action = menu.addAction("Open")
         reveal_action = menu.addAction("Show in File Explorer")
         action = menu.exec(event.globalPos())
-        if action == collect:
-            self._import_result(chat_id)
-        elif action == open_action:
+        if action == open_action:
             self.window().open_path(path)
         elif action == reveal_action:
             self.window().reveal_path(path)
+
+
+class ChatTitle(QPushButton):
+    def setText(self, title):
+        self.setToolTip(title)
+        self.ensurePolished()
+        shown = self.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 300)
+        super().setText(shown.replace("&", "&&"))
 
 
 class MessageWidget(QFrame):
@@ -344,16 +356,24 @@ class MessageWidget(QFrame):
         self.preview = None
         self.version_id = None
         self.setObjectName("userMessage" if role == "user" else "assistantMessage")
-        self.setMaximumWidth(920)
+        self.setMaximumWidth(958)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(5)
-        if role != "user":
-            self.role_label = QLabel("Qwen Codex")
-            self.role_label.setObjectName("messageRole")
-            layout.addWidget(self.role_label)
+        layout.setContentsMargins(*((18, 9, 18, 9) if role == "user" else (0, 0, 0, 0)))
+        layout.setSpacing(8)
+        self.timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        self.elapsed = None
+        self.work = QToolButton()
+        self.work.setObjectName("work")
+        self.work.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.work.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.work.setCheckable(True)
+        self.work.setText("Working")
+        self.work.setIcon(line_icon("chevron-right"))
+        self.work.toggled.connect(self.toggle_work)
+        self.work.hide()
+        layout.addWidget(self.work, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignAbsolute)
         self.activity = QLabel()
         self.activity.setObjectName("taskActivity")
         self.activity.setWordWrap(True)
@@ -364,19 +384,34 @@ class MessageWidget(QFrame):
         self.browser.set_message(text)
         self.thinking_view = None
 
+    def toggle_work(self, expanded):
+        self.work.setIcon(line_icon("chevron-down" if expanded else "chevron-right"))
+        if self.thinking_view:
+            self.thinking_view.setVisible(expanded)
+        self.adjustSize()
+        self.updateGeometry()
+
+    def finish_work(self, seconds):
+        self.elapsed = max(0, int(seconds))
+        minutes, seconds = divmod(self.elapsed, 60)
+        duration = (f"{minutes}m " if minutes else "") + (f"{seconds}s" if self.elapsed else "<1s")
+        self.work.setText("Worked for " + duration)
+        if not self.thinking_view:
+            self.append_thinking("No local reasoning available for this response.")
+            self.thinking_view.setFixedHeight(52)
+        self.work.setChecked(False)
+        self.work.show()
+        self.toggle_work(False)
+
     def append_thinking(self, text: str):
         if self.thinking_view is None:
-            button = QToolButton()
-            button.setText("Razonamiento del modelo local")
-            button.setCheckable(True)
-            button.setChecked(True)
+            self.work.show()
             view = QPlainTextEdit()
             view.setReadOnly(True)
             view.setFixedHeight(145)
             view.setMaximumBlockCount(240)
-            button.toggled.connect(view.setVisible)
-            self.layout().insertWidget(2, button)
-            self.layout().insertWidget(3, view)
+            self.layout().insertWidget(2, view)
+            view.setVisible(self.work.isChecked())
             self.thinking_view = view
             self.adjustSize()
         view = self.thinking_view
@@ -429,7 +464,7 @@ class MessageRow(QWidget):
     def set_row_width(self, width: int):
         width = max(280, min(960, width))
         self.setFixedWidth(width)
-        message_width = self.message.natural_width(width - 12)
+        message_width = self.message.natural_width(int(width * .78) if self.role == "user" else width)
         self.message.setFixedWidth(message_width)
 
 
@@ -438,7 +473,7 @@ class Composer(QPlainTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(82)
+        self.setMinimumHeight(60)
         self.setMaximumHeight(250)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.textChanged.connect(self._schedule_resize)
@@ -466,7 +501,7 @@ class Composer(QPlainTextEdit):
             text_layout.endLayout()
             block = block.next()
         desired = visual_lines * self.fontMetrics().lineSpacing() + 42
-        self.setFixedHeight(max(82, min(250, desired)))
+        self.setFixedHeight(max(60, min(250, desired)))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -811,7 +846,10 @@ class DiffPreviewPanel(QFrame):
         self.toggle.setObjectName("diffToggle")
         self.toggle.setCheckable(True)
         self.toggle.setChecked(True)
-        layout.addWidget(self.toggle)
+        self.header = QHBoxLayout()
+        self.header.addWidget(self.toggle, 1)
+        layout.addLayout(self.header)
+        self.diffs = diffs
         self.body = QWidget()
         layout.addWidget(self.body)
         layout = QVBoxLayout(self.body)
@@ -869,6 +907,36 @@ class DiffPreviewPanel(QFrame):
         self.buttons.accepted.connect(self.accepted)
         self.buttons.rejected.connect(self.rejected)
         layout.addWidget(self.buttons)
+
+    def applied(self, owner, version):
+        self.finish("View changes")
+        title = Path(next(iter(self.diffs))).name if len(self.diffs) == 1 else f"{len(self.diffs)} paths"
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setText(label.fontMetrics().elidedText(title, Qt.TextElideMode.ElideMiddle, 210))
+        label.setToolTip(title)
+        self.header.insertWidget(0, label)
+        plus = minus = 0
+        for diff in self.diffs.values():
+            for line in (diff or "").splitlines():
+                if line.startswith(("+++ ", "--- ")):
+                    continue
+                plus += line.startswith("+")
+                minus += line.startswith("-")
+        if plus or minus:
+            self.header.insertWidget(1, QLabel(f'<span style="color:#40be78">+{plus}</span>  <span style="color:#fa725e">−{minus}</span>'))
+        undo = QPushButton("Undo")
+        undo.setIcon(line_icon("undo-2"))
+        def restore():
+            if owner._busy():
+                return
+            if (owner.history._last() or {}).get("id") == version and owner.history.can_undo:
+                owner.undo_last()
+            else:
+                owner.show_versions()
+        undo.clicked.connect(restore)
+        self.header.insertWidget(self.header.count()-1, undo)
+        self._update_size()
 
     def _toggle_body(self, expanded):
         self.body.setVisible(expanded)
@@ -1377,7 +1445,7 @@ class ApplyChangesWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class ChatWindow(QMainWindow):
+class ChatWindow(Navigation, QMainWindow):
     access_requested = Signal(object)
 
     def __init__(self):
@@ -1385,7 +1453,7 @@ class ChatWindow(QMainWindow):
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setWindowTitle("Qwen Codex")
         self.setWindowIcon(QIcon(str(self._icon_path())))
-        self.resize(1180, 820)
+        self.resize(1360, 880)
         self.setMinimumSize(920, 680)
         self.workspace = Workspace()
         global _ICON_COLOR
@@ -1417,6 +1485,7 @@ class ChatWindow(QMainWindow):
         self.active_task = None
         self.unit_worker = None
         self._ledger_running = False
+        self.voice_active = False
         self._processing = False
         self._pending_change = None
         self.cancelled = False
@@ -1437,6 +1506,7 @@ class ChatWindow(QMainWindow):
         self._chat_navigation: list[str] = []
         self._chat_navigation_index = -1
         self._navigation_cache: dict[str, dict] = {}
+        self._recent_traces = {}
         self._stream_buffer = ""
         self._build_ui()
         self.access_requested.connect(self._resolve_file_access, Qt.ConnectionType.QueuedConnection)
@@ -1452,7 +1522,7 @@ class ChatWindow(QMainWindow):
         self._activity_timer = QTimer(self)
         self._activity_timer.setInterval(1000)
         self._activity_timer.timeout.connect(self._refresh_activity)
-        self.composer_column.setFixedWidth(min(920, max(400, self.width() - 308)))
+        self.composer_column.setFixedWidth(min(958, max(400, self.width() - 374)))
         settings = self.workspace.state.get("settings", {})
         styles = self._load_styles(
             settings.get("theme", "dark"),
@@ -1488,13 +1558,13 @@ class ChatWindow(QMainWindow):
         app_bar.setObjectName("appBar")
         app_bar_layout = QHBoxLayout(app_bar)
         app_bar_layout.setContentsMargins(12, 2, 12, 2)
-        app_bar_layout.setSpacing(4)
-        self.back_button = self._icon_button("arrow-left", "Back", lambda: self._navigate_chat(-1))
-        self.forward_button = self._icon_button("arrow-right", "Forward", lambda: self._navigate_chat(1))
+        app_bar_layout.setSpacing(10)
+        self.back_button = self._icon_button("chevron-left", "Back", lambda: self._navigate_chat(-1))
+        self.forward_button = self._icon_button("chevron-right", "Forward", lambda: self._navigate_chat(1))
         self.sidebar_button = self._icon_button("panel-left", "Toggle sidebar", lambda: self._toggle_sidebar())
+        app_bar_layout.addWidget(self.sidebar_button)
         app_bar_layout.addWidget(self.back_button)
         app_bar_layout.addWidget(self.forward_button)
-        app_bar_layout.addWidget(self.sidebar_button)
         app_bar_layout.addSpacing(12)
         self.menu_bar = QHBoxLayout()
         self.menu_bar.setSpacing(2)
@@ -1518,41 +1588,12 @@ class ChatWindow(QMainWindow):
         outer.addLayout(shell, 1)
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
-        self.sidebar.setFixedWidth(252)
+        self.sidebar.setFixedWidth(310)
         self.sidebar_visible = True
         nav = QVBoxLayout(self.sidebar)
-        nav.setContentsMargins(14, 12, 14, 14)
-        nav.setSpacing(7)
-        brand = QLabel("Qwen Codex")
-        brand.setObjectName("brand")
-        brand_row = QHBoxLayout()
-        brand_row.addWidget(brand)
-        brand_row.addStretch(1)
-        nav.addLayout(brand_row)
-        self.new_chat_button = QPushButton("New Chat")
-        self.new_chat_button.setIcon(line_icon("square-pen"))
-        self.new_chat_button.setProperty("iconName", "square-pen")
-        self.new_chat_button.setObjectName("newChatButton")
-        self.new_chat_button.clicked.connect(self.new_chat)
-        nav.addWidget(self.new_chat_button)
-        self.queue_button = self._sidebar_action("list-checks", "Queue analysis",
-            "Send your draft to a separate read-only chat. Right-click a result to import it.", self._queue_analysis)
-        nav.addWidget(self.queue_button)
-        chats_heading = QLabel("Chats")
-        chats_heading.setObjectName("sectionHeading")
-        nav.addWidget(chats_heading)
-        self.chats_list = QListWidget()
-        self.chats_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.chats_list.itemClicked.connect(lambda item: self._load_chat(item.data(Qt.ItemDataRole.UserRole)))
-        self.chats_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.chats_list.customContextMenuRequested.connect(self._chat_context_menu)
-        nav.addWidget(self.chats_list, 1)
-        self.versions_button = self._sidebar_action("history", "Versions", "Local versions and recovery", self.show_versions)
-        self.tasks_button = self._sidebar_action("list-checks", "Plan by blocks", "View the current task plan", self.show_task)
-        self.settings_button = self._sidebar_action("sliders-horizontal", "Context settings", "Configure conversation context", self.open_context_settings)
-        nav.addWidget(self.versions_button)
-        nav.addWidget(self.tasks_button)
-        nav.addWidget(self.settings_button)
+        nav.setContentsMargins(10, 8, 10, 9)
+        nav.setSpacing(2)
+        self.build_navigation(nav, line_icon)
         shell.addWidget(self.sidebar)
         content = QWidget()
         content.setObjectName("content")
@@ -1565,10 +1606,16 @@ class ChatWindow(QMainWindow):
         head.setContentsMargins(18, 8, 20, 8)
         head.setSpacing(10)
         self.header_new_chat_button = self._icon_button("square-pen", "New Chat (Ctrl+N)", lambda: self.new_chat())
-        head.addWidget(self.header_new_chat_button)
+        self.header_new_chat_button.setParent(header)
+        self.header_new_chat_button.hide()
         titles = QVBoxLayout()
         titles.setSpacing(1)
-        self.chat_title = QLabel("New Chat")
+        self.chat_title = ChatTitle("New Chat")
+        self.chat_title.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.chat_title.setIcon(line_icon("chevron-down"))
+        self.chat_title.setMaximumWidth(390)
+        self.chat_title.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.chat_title.clicked.connect(lambda: self.chat_menu(self.chat["id"], self.chat_title.mapToGlobal(self.chat_title.rect().bottomLeft())))
         self.chat_title.setObjectName("appTitle")
         self.folder_label = QToolButton()
         self.folder_label.setObjectName("projectPathButton")
@@ -1577,8 +1624,9 @@ class ChatWindow(QMainWindow):
         self.folder_label.setProperty("iconName", "folder")
         self.folder_label.clicked.connect(self.choose_folder)
         titles.addWidget(self.chat_title)
-        titles.addWidget(self.folder_label)
         head.addLayout(titles)
+        self.folder_label.setMaximumWidth(190)
+        head.addWidget(self.folder_label)
         head.addStretch()
         self.status_label = QLabel("●")
         self.status_label.setObjectName("statusOffline")
@@ -1629,22 +1677,25 @@ class ChatWindow(QMainWindow):
         foot.addStretch()
         self.composer_column = QFrame()
         self.composer_column.setObjectName("composerCard")
-        self.composer_column.setMaximumWidth(920)
+        self.composer_column.setMaximumWidth(958)
         composer = QVBoxLayout(self.composer_column)
         composer.setContentsMargins(14, 10, 14, 12)
         composer.setSpacing(2)
         self.composer = Composer()
         self.composer.setObjectName("composer")
-        self.composer.setPlaceholderText("Message Qwen Codex")
+        self.composer.setPlaceholderText("Work with Q1 Codex")
         self.composer.send_requested.connect(self.send_prompt)
         composer.addWidget(self.composer)
-        toolbar = QHBoxLayout()
+        self.tool_row = QWidget()
+        self.tool_row.setObjectName("composerTools")
+        toolbar = QHBoxLayout(self.tool_row)
+        toolbar.setContentsMargins(0,0,0,0)
         self.attach_button = self._icon_button("plus", "Attach files or folder", self.attach_files)
         toolbar.addWidget(self.attach_button)
         self.access_button = QToolButton()
         self.access_button.setObjectName("accessButton")
         self.access_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.access_button.setIcon(line_icon("shield", "#d98744"))
+        self.access_button.setIcon(QIcon())
         self.access_button.setIconSize(QSize(16, 16))
         self.access_button.clicked.connect(self._show_access_menu)
         toolbar.addWidget(self.access_button)
@@ -1656,11 +1707,17 @@ class ChatWindow(QMainWindow):
         self.context_label.setObjectName("composerHint")
         self.context_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.context_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        composer.addWidget(self.context_label)
+        self.context_label.setParent(self.sidebar)
+        self.context_label.hide()
         self._render_context()
         self.model_label = model = QLabel("DeepSeek 9B Q5_K_M")
         model.setObjectName("modelLabel")
         toolbar.addWidget(model)
+        self.voice = Dictation(self)
+        self.voice.activeChanged.connect(self.recording)
+        self.voice.ready.connect(self.transcript)
+        self.mic_button = self._icon_button("mic", "Dictate · Whisper Tiny (CPU)", self.voice.start)
+        toolbar.addWidget(self.mic_button)
         self.send_button = QToolButton()
         self.send_button.setIcon(line_icon("arrow-up", "#171717"))
         self.send_button.setIconSize(QSize(18, 18))
@@ -1669,7 +1726,8 @@ class ChatWindow(QMainWindow):
         self.send_button.setAccessibleName("Send")
         self.send_button.clicked.connect(self._send_or_stop)
         toolbar.addWidget(self.send_button)
-        composer.addLayout(toolbar)
+        composer.addWidget(self.tool_row)
+        composer.addWidget(self.voice)
         foot.addWidget(self.composer_column)
         foot.addStretch()
         self.footer = footer
@@ -1825,6 +1883,10 @@ class ChatWindow(QMainWindow):
 
         file_menu = menus["File"]
         self._menu_action(file_menu, "New Chat", "Ctrl+N", self.new_chat)
+        self._menu_action(file_menu, "New Project…", "", self.new_project)
+        self._menu_action(file_menu, "Open Folder…", "Ctrl+O", self.choose_folder)
+        self._menu_action(file_menu, "Attach files…", "Ctrl+U", self.pick_files)
+        file_menu.addSeparator()
         self._menu_action(file_menu, "Close", "Ctrl+W", self.new_chat)
         file_menu.addSeparator()
         self._menu_action(file_menu, "Quit", "Alt+F4", self.close)
@@ -1842,7 +1904,7 @@ class ChatWindow(QMainWindow):
             elif command == "redo":
                 self.redo_edit_action = action
         edit_menu.addSeparator()
-        self._menu_action(edit_menu, "Settings", "", self.open_settings)
+        self._menu_action(edit_menu, "Settings…", "Ctrl+,", self.open_settings)
 
         view_menu = menus["View"]
         self._toggle_sidebar_action = self._menu_action(view_menu, "Toggle sidebar", "Ctrl+Shift+S", self._toggle_sidebar)
@@ -1856,10 +1918,12 @@ class ChatWindow(QMainWindow):
         self._menu_action(view_menu, "Back", "Alt+Left", lambda: self._navigate_chat(-1))
         self._menu_action(view_menu, "Forward", "Alt+Right", lambda: self._navigate_chat(1))
 
+        view_menu.addSeparator()
+        self._menu_action(view_menu, "Archived chats", "", lambda: self.show_archive(not self.archive_mode))
+        self._menu_action(view_menu, "Versions", "", self.show_versions)
+        self._menu_action(view_menu, "Toggle Full Screen", "F11", lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen())
         help_menu = menus["Help"]
-        self._menu_action(help_menu, "Check for updates", "", self._check_for_updates)
-        self._menu_action(help_menu, "Keyboard shortcuts", "", self._show_shortcuts)
-        self._menu_action(help_menu, "Documentation", "", lambda: self.open_path(str(installation_dir() / "README.md")))
+        self._menu_action(help_menu, "Keyboard shortcuts", "Ctrl+/", self._show_shortcuts)
         self._update_navigation_actions()
 
     def _edit_command(self, command):
@@ -1932,7 +1996,7 @@ class ChatWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl("https://github.com/Sigilo-dev/QwenCodex/releases/latest"))
 
     def _show_shortcuts(self):
-        QMessageBox.information(self, "Keyboard shortcuts", "Ctrl+N  New chat\nEnter  Send\nCtrl+Enter  New line\nCtrl+F  Find in chat\nCtrl+Shift+S  Toggle sidebar\nCtrl+J  Toggle bottom panel\nAlt+Left / Alt+Right  Back / Forward\nCtrl+Z / Ctrl+Y  Undo / Redo text editing")
+        QMessageBox.information(self, "Keyboard shortcuts", "Ctrl+N  New chat\nCtrl+O  Open folder\nCtrl+U  Attach files\nF11  Full screen\nEnter  Send\nCtrl+Enter  New line\nCtrl+F  Find in chat\nCtrl+Shift+S  Toggle sidebar\nCtrl+J  Toggle bottom panel\nAlt+Left / Alt+Right  Back / Forward\nCtrl+Z / Ctrl+Y  Undo / Redo text editing")
 
     def _record_navigation(self, chat_id):
         if self._chat_navigation_index + 1 < len(self._chat_navigation):
@@ -1978,20 +2042,6 @@ class ChatWindow(QMainWindow):
         if hasattr(self, "access_options"):
             self._refresh_access_menu()
 
-    def _refresh_navigation(self):
-        self.chats_list.clear()
-        for chat in self.workspace.chats():
-            item = QListWidgetItem(chat["title"] or "New Chat")
-            item.setData(Qt.ItemDataRole.UserRole, chat["id"])
-            item.setToolTip(chat["project"])
-            self.chats_list.addItem(item)
-        current_id = self.chat.get("id")
-        for index in range(self.chats_list.count()):
-            item = self.chats_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == current_id:
-                self.chats_list.setCurrentItem(item)
-                break
-
     def _queue_changed(self):
         count = len(self.background.jobs)
         self.queue_button.setText(f"Queue analysis ({count})" if count else "Queue analysis")
@@ -2033,33 +2083,6 @@ class ChatWindow(QMainWindow):
         self._add_message("assistant", f"**Analysis · {child['title']}** (untrusted evidence)\n\n{text}")
         self._remember(text)
 
-    def _chat_context_menu(self, position):
-        item = self.chats_list.itemAt(position)
-        if item is None:
-            return
-        chat_id = item.data(Qt.ItemDataRole.UserRole)
-        menu = QMenu(self.chats_list)
-        if self.background.contains(chat_id):
-            cancel = menu.addAction("Cancel analysis")
-            if menu.exec(self.chats_list.mapToGlobal(position)) == cancel:
-                self.background.cancel(chat_id)
-            return
-        collect = menu.addAction("Import result into current chat")
-        collect.setEnabled(chat_id != self.chat["id"] and
-                           self.workspace.load_chat(chat_id).get("job_status") == "Ready")
-        open_action = menu.addAction("Open chat")
-        rename_action = menu.addAction("Rename chat")
-        delete_action = menu.addAction("Delete chat")
-        action = menu.exec(self.chats_list.mapToGlobal(position))
-        if action == collect:
-            self._import_result(chat_id)
-        elif action == open_action:
-            self._load_chat(chat_id)
-        elif action == rename_action:
-            self._rename_chat(chat_id, item.text())
-        elif action == delete_action:
-            self._delete_chat(chat_id)
-
     def _rename_chat(self, chat_id, current_title=""):
         if self._busy():
             return
@@ -2074,6 +2097,7 @@ class ChatWindow(QMainWindow):
             if chat_id == self.chat.get("id"):
                 self.chat["title"] = renamed["title"]
                 self.chat["title_custom"] = True
+                self.chat["updated_at"] = renamed["updated_at"]
                 self.chat_title.setText(renamed["title"])
             self._navigation_cache[chat_id] = copy.deepcopy(renamed)
             self._refresh_navigation()
@@ -2123,7 +2147,7 @@ class ChatWindow(QMainWindow):
             QMessageBox.warning(self, "Could not delete chat", str(exc))
 
     def _busy(self):
-        return self._processing or self._ledger_running or any(worker and worker.isRunning() for worker in (
+        return self.voice_active or self._processing or self._ledger_running or any(worker and worker.isRunning() for worker in (
             self.worker, self.clone_worker, self.clone_plan_worker, self.change_worker, self.unit_worker))
 
     def _save_chat(self):
@@ -2134,11 +2158,17 @@ class ChatWindow(QMainWindow):
             row = self.message_layout.itemAt(index).widget()
             if isinstance(row, MessageRow):
                 item = {"role": row.message.role, "content": row.message.text}
+                if row.message.timestamp:
+                    item["timestamp"] = row.message.timestamp
+                if row.message.elapsed is not None:
+                    item["elapsed"] = row.message.elapsed
                 if row.message.version_id:
                     item["version_id"] = row.message.version_id
                 if getattr(row.message, "version_ids", None):
                     item["version_ids"] = row.message.version_ids
                 messages.append(item)
+        changed = [(m["role"],m["content"]) for m in messages] != [
+            (m["role"],m["content"]) for m in self.chat.get("messages", [])]
         self.chat["messages"] = messages
         self.chat["draft"] = self.composer.toPlainText()
         self._navigation_cache[self.chat["id"]] = copy.deepcopy(self.chat)
@@ -2146,7 +2176,7 @@ class ChatWindow(QMainWindow):
             if not self.chat.get("title_custom", False):
                 first = next((item["content"] for item in messages if item["role"] == "user"), "Analysis tasks" if self.chat.get("jobs") else "Draft")
                 self.chat["title"] = " ".join(first.split())[:60]
-            self.workspace.save_chat(self.chat)
+            self.workspace.save_chat(self.chat, touch=changed)
             self.chat_title.setText(self.chat["title"])
             self._refresh_navigation()
 
@@ -2179,6 +2209,7 @@ class ChatWindow(QMainWindow):
                 except (OSError, RuntimeError, ValueError) as exc:
                     task_error = str(exc)
             self._restoring = True
+            self.current_message = self.clone_message = None
             self._clear_messages()
             self.chat = chat
             self.client.mtp_enabled = self._inference_profile()[0]
@@ -2194,6 +2225,13 @@ class ChatWindow(QMainWindow):
             self.conversation = list(chat.get("messages", []))
             for message in self.conversation:
                 widget = self._add_message(message["role"], message["content"])
+                widget.timestamp = message.get("timestamp", "")
+                widget.setToolTip(widget.timestamp.replace("T", " ")[:19])
+                if message["role"] == "assistant" and isinstance(message.get("elapsed"), int):
+                    trace = self._recent_traces.get((chat_id, widget.timestamp))
+                    if trace:
+                        widget.append_thinking(trace)
+                    widget.finish_work(message["elapsed"])
                 ids = message.get("version_ids") or [message.get("version_id")]
                 widget.version_ids = [value for value in ids if isinstance(value, str)]
                 for version_id in widget.version_ids:
@@ -2206,24 +2244,13 @@ class ChatWindow(QMainWindow):
             self.composer.setPlainText(chat.get("draft", ""))
             self.chat_title.setText(chat.get("title", "New Chat"))
             self._show_working_folder()
+            self._refresh_navigation()
             if record_navigation:
                 self._record_navigation(chat_id)
         except (OSError, RuntimeError, ValueError) as exc:
             QMessageBox.warning(self, "Could not open chat", str(exc))
         finally:
             self._restoring = False
-
-    def attach_files(self):
-        menu = QMenu(self)
-        files = menu.addAction("Attach text files…")
-        folder = menu.addAction("Choose working folder…")
-        action = menu.exec(self.attach_button.mapToGlobal(self.attach_button.rect().bottomLeft()))
-        if action == folder:
-            self.choose_folder()
-        elif action == files:
-            paths, _ = QFileDialog.getOpenFileNames(self, "Attach files")
-            if paths:
-                self.composer.insertPlainText("\n" + "\n".join(chr(96) + path + chr(96) for path in paths))
 
     def edit_memory(self):
         dialog = ProjectMemoryDialog(self.workspace.memory(str(self.files.working_root)), self)
@@ -2477,7 +2504,8 @@ class ChatWindow(QMainWindow):
         )
         if re.fullmatch(r"#[0-9a-fA-F]{6}", accent or ""):
             text_color = "#101010" if theme == "light" else "#101010"
-            styles += f"\nQListWidget::item:selected, QMenu::item:selected {{ background: {accent}; color: {text_color}; }}\n"
+            if theme == "light":
+                styles += f"\nQListWidget::item:selected, QMenu::item:selected {{ background: {accent}; color: {text_color}; }}\n"
             styles += f"QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {accent}; }}\n"
             styles += f"QLineEdit, QPlainTextEdit {{ selection-background-color: {accent}; }}\n"
         if theme == "light":
@@ -2487,7 +2515,21 @@ class ChatWindow(QMainWindow):
     def _add_message(self, role: str, text="") -> MessageWidget:
         self.empty_state.hide()
         message = MessageWidget(role, text)
+        message.setToolTip(message.timestamp.replace("T", " ")[:19])
         row = MessageRow(message, role)
+        if role == "assistant":
+            actions = QHBoxLayout()
+            actions.setSpacing(1)
+            for icon, label, callback in (
+                    ("copy", "Copy", lambda: QApplication.clipboard().setText(message.text)),
+                    ("volume-2", "Read aloud / Stop", lambda: self.speak(message.text)),
+                    ("ellipsis", "More", lambda: self.message_menu(message, more.mapToGlobal(more.rect().bottomLeft())))):
+                more = self._icon_button(icon, label, callback)
+                more.setObjectName("messageAction")
+                more.setIconSize(QSize(17,17))
+                actions.addWidget(more)
+            actions.addStretch()
+            message.layout().addLayout(actions)
         row.set_row_width(min(960, max(280, self.scroll.viewport().width() - 48)))
         index = self.message_layout.count() - 1
         self.message_layout.insertWidget(index, row, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -2497,6 +2539,8 @@ class ChatWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "sidebar"):
+            self.sidebar.setFixedWidth(min(444, max(255, int(self.width() * .232))))
         if hasattr(self, "resize_grip") and self.centralWidget():
             root = self.centralWidget()
             self.resize_grip.move(root.width() - self.resize_grip.width(), root.height() - self.resize_grip.height())
@@ -2519,13 +2563,13 @@ class ChatWindow(QMainWindow):
     def _resize_columns(self):
         if not hasattr(self, "scroll"):
             return
-        row_width = min(920, max(280, self.scroll.viewport().width() - 48))
+        row_width = min(958, max(280, self.scroll.viewport().width() - 48))
         for index in range(self.message_layout.count()):
             row = self.message_layout.itemAt(index).widget()
             if isinstance(row, MessageRow):
                 row.set_row_width(row_width)
         if hasattr(self, "composer_column"):
-            self.composer_column.setFixedWidth(min(920, max(400, self.scroll.viewport().width() - 64)))
+            self.composer_column.setFixedWidth(min(958, max(382, self.scroll.viewport().width() - 56)))
         if hasattr(self, "folder_label") and self.files.working_root:
             self._show_working_folder()
 
@@ -2550,11 +2594,32 @@ class ChatWindow(QMainWindow):
         self.composer.clear()
         self.chat_title.setText("New Chat")
         self._record_navigation(self.chat["id"])
+        self._refresh_navigation()
         self._restoring = False
         self.composer.setFocus()
 
-    def choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Choose a working folder")
+    def new_project(self):
+        if self._busy():
+            return
+        name, ok = QInputDialog.getText(self, "New Project", "Folder name")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        if name in {".", ".."} or Path(name).name != name or ":" in name:
+            QMessageBox.warning(self, "New Project", "Enter a folder name, not a path.")
+            return
+        path = self.workspace.projects_dir / name
+        try:
+            path.mkdir()
+        except OSError as error:
+            QMessageBox.warning(self, "New Project", str(error))
+            return
+        self.choose_folder(str(path))
+
+    def choose_folder(self, value=None):
+        if self._busy():
+            return
+        folder = value if isinstance(value, str) else QFileDialog.getExistingDirectory(self, "Choose a working folder")
         if not folder:
             return
         try:
@@ -2576,7 +2641,7 @@ class ChatWindow(QMainWindow):
         full_path = str(self.files.working_root)
         self.folder_label.setToolTip(full_path)
         self.folder_label.setText(QFontMetrics(self.folder_label.font()).elidedText(
-            full_path, Qt.TextElideMode.ElideMiddle, 340
+            self.files.working_root.name or full_path, Qt.TextElideMode.ElideMiddle, 150
         ))
 
     def _authorize_prompt_paths(self, paths: list[str]) -> bool:
@@ -2951,15 +3016,28 @@ class ChatWindow(QMainWindow):
             self._activity_timer.start()
             self._refresh_activity()
         elif not active:
+            timed = self._activity_timer.isActive()
             self._activity_timer.stop()
             for message in (self.current_message, self.clone_message):
                 if message:
                     message.set_activity("")
+                    if timed and message.elapsed is None:
+                        if message.thinking_view:
+                            self._recent_traces[(self.chat["id"], message.timestamp)] = message.thinking_view.toPlainText()
+                            if len(self._recent_traces) > 30:
+                                del self._recent_traces[next(iter(self._recent_traces))]
+                        message.finish_work(time.monotonic() - self._task_started)
+            if timed:
+                self._save_chat()
+                self.conversation = list(self.chat["messages"])
         self.composer.setEnabled(not active)
         self.send_button.setEnabled(not self.change_worker or not self.change_worker.isRunning())
         self.send_button.setIcon(line_icon("square" if active else "arrow-up", "#171717"))
         self.send_button.setToolTip("Stop" if active else "Send (Enter) · New line (Ctrl+Enter)")
         self.send_button.setAccessibleName("Stop" if active else "Send")
+        self.mic_button.setEnabled(not active)
+        self.repo_button.setEnabled(not active)
+        self.plugins_button.setEnabled(not active)
         self.new_chat_button.setEnabled(not active)
         self.queue_button.setEnabled(not active)
         self.folder_label.setEnabled(not active)
@@ -3102,7 +3180,11 @@ class ChatWindow(QMainWindow):
 
     def _bounded_history(self) -> list[dict[str, str]]:
         from RepositoryIntelligence import ContextManager
-        return ContextManager.compact(self.conversation, max(1000, self.context_tokens // 2), self.context_turns)
+        budget = max(1000, self.context_tokens // 2)
+        compacted = ContextManager.compact(self.conversation, budget, self.context_turns)
+        self.chat["context_compacted"] = len(compacted) < len(self.conversation)
+        self._render_context()
+        return compacted
 
     def _stream_text(self, text: str):
         if self.current_message:
@@ -3154,6 +3236,11 @@ class ChatWindow(QMainWindow):
             f"plantilla y contexto de herramientas.\n{mtp_status}"
             + ("\nGeneración HTML compacta activa." if compact else "")
         )
+
+        limit = self.active_context or self.context_tokens
+        free = f"\nDisponibles aprox. {max(0,limit-incoming-generated):,} tokens" if measured else ""
+        self.monitor.render(self.chat, limit, incoming + generated if measured else None,
+                            self.context_label.text() + free + ("\nHistorial compactado" if self.chat.get("context_compacted") else "") + "\n" + self.context_label.toolTip())
 
     def _task_diagnostic(self, metadata: dict):
         keys = ("prompt_eval_count", "eval_count")
@@ -3342,7 +3429,7 @@ class ChatWindow(QMainWindow):
             self.current_message.version_id = self.history._last()["id"]
             self.current_message.version_ids = list(dict.fromkeys([*getattr(self.current_message, "version_ids", []), self.current_message.version_id]))
             if self.current_message.preview:
-                self.current_message.preview.finish("Ver cambios aplicados")
+                self.current_message.preview.applied(self, self.current_message.version_id)
         report = (self.history._last() or {}).get("validation", {})
         entry = self.history._last() or {}
         directory = entry.get("directory") or {}
@@ -3352,9 +3439,9 @@ class ChatWindow(QMainWindow):
             path = applied[0]
             existed = any(b.get("sha256") and b["path"] == str(path) for b in entry.get("before", []))
             action = "Eliminé" if not Path(path).exists() else "Actualicé" if existed else "Creé"
-            self._set_final(f"{action} `{path}`. Puedes deshacer el cambio desde Edit → Undo.")
+            self._set_final(f"{action} `{path}`. Puedes deshacer el cambio desde Versions.")
         else:
-            self._set_final(f"**Apliqué cambios en {len(applied)} rutas.**\n\n{names}\n\nPuedes deshacerlos desde Edit → Undo.")
+            self._set_final(f"**Apliqué cambios en {len(applied)} rutas.**\n\n{names}\n\nPuedes deshacerlos desde Versions.")
         if "renamed" in report:
             total = report["total"]
             done = report["renamed"] + report["already"]
@@ -3566,7 +3653,8 @@ class ChatWindow(QMainWindow):
     def _show_placement(self, label, detail):
         via_ram = label == "CPU" or label.startswith("GPU ") and label != "GPU 100%"
         visible = f"{label} · usa RAM" if via_ram else label
-        self.model_label.setText("DeepSeek 9B Q5_K_M" + (f" · {visible}" if visible else ""))
+        self.model_label.setText("DeepSeek 9B Q5_K_M" + (" · RAM" if via_ram else ""))
+        detail = visible + " " + detail
         self.model_label.setToolTip(detail + ("\nOllama mantiene parte o todo el modelo en RAM. La generación puede ser más lenta." if via_ram else ""))
 
     def _update_status(self, online: bool, models: list):
@@ -3593,6 +3681,8 @@ class ChatWindow(QMainWindow):
         self._open_native(path, reveal=True)
 
     def closeEvent(self, event: QCloseEvent):
+        if self.voice_active:
+            self.voice.cancel()
         if self.change_worker and self.change_worker.isRunning():
             event.ignore()
             return
@@ -3608,6 +3698,9 @@ class ChatWindow(QMainWindow):
             return
         if self.status_worker and self.status_worker.isRunning():
             self.status_worker.wait(4500)
+        self.monitor.timer.stop()
+        if self.monitor.smi.state().value:
+            self.monitor.smi.waitForFinished(2500)
         self._save_chat()
         event.accept()
 
