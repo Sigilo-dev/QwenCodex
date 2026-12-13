@@ -102,7 +102,7 @@ TASK_RESPONSE_SCHEMA = {
 }
 
 
-def checkout_schema(prompt, full_access=False):
+def checkout_schema(prompt, full_access=False, *, narrow=True):
     """Constrain each operation independently so a patch cannot omit its new text."""
     schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
     changes = schema["properties"]["changes"]
@@ -134,7 +134,7 @@ def checkout_schema(prompt, full_access=False):
     can_delete = can_delete or (full_access and deletion_requested(prompt))
     if not can_delete:
         variants[4]["properties"]["operation"]["enum"] = ["mkdir"]
-    if (len(requested) == 1 and not can_delete
+    if (narrow and len(requested) == 1 and not can_delete
             and not re.search(r"(?i)sem[aá]ntic|symbol|s[ií]mbolo|carpeta|folder|director[yio]|funci[oó]n|function|variable|class|clase", prompt)):
         changes["items"] = variants[requested.pop()]
     else:
@@ -885,6 +885,36 @@ class ProjectTaskWorker(QThread):
 
     def run(self):
         try:
+            if not self.read_only:
+                from Documents import page_target, generate_page
+                from ProjectRename import requested_brand, prepare_rename
+                brand = requested_brand(self.prompt)
+                if brand and len(self.requested_paths) <= 1:
+                    root = Path(self.requested_paths[0]) if self.requested_paths else self.files.working_root
+                    if root and root.is_dir():
+                        package = bool(re.search(r"(?i)fork|proyecto|paquete|project|package|repositorio|nombre del", self.prompt))
+                        plan = prepare_rename(self.files, root, brand, self.progress.emit,
+                                              self.isInterruptionRequested, package)
+                        if isinstance(plan, str):
+                            self.completed.emit(dict(kind="reply", message=plan, changes=[], _creation_verified=True))
+                            return
+                        if plan:
+                            self.completed.emit(dict(kind="proposal", message=plan.label, _plan=plan,
+                                                     changes=[dict(operation="rename_symbols", path=str(root))]))
+                            return
+                target = page_target(self.prompt, self.files.working_root, self.requested_paths)
+                if target:
+                    target = self.files.require_task_scope(target)
+                    if not target.parent.is_dir():
+                        raise FileAccessError(f"Missing destination folder {target.parent}")
+                    baseline = target.read_bytes() if target.is_file() else None
+                    item = generate_page(self, target)
+                    plan = self.files.prepare_changes([item], f"HTML · {target.name}")
+                    if plan.before.get(target) != baseline:
+                        raise FileAccessError("El destino cambió durante la generación.")
+                    plan.validation["document"] = str(target)
+                    self.completed.emit(dict(kind="proposal", message=plan.label, _plan=plan, changes=[item]))
+                    return
             self.progress.emit("Searching files within the authorized paths…")
             instructions = load_instructions()
             instructions += "\nCurrent protocol: replace_all supports a boolean ignore_case (false by default). To remove every occurrence of a name from code and docs, use whole_word=false and ignore_case=true. Always use THIS task's scope and verified local counts, never the default folder."
@@ -909,7 +939,7 @@ class ProjectTaskWorker(QThread):
                     "to edit its content. Existing file destinations can be replaced by create, copy, "
                     "move or rename. Missing parent folders are prepared locally. No confirmation is needed."
                 )
-            response_schema = checkout_schema(self.prompt, self.files.full_access) if self.after_clone else TASK_RESPONSE_SCHEMA
+            response_schema = checkout_schema(self.prompt, self.files.full_access, narrow=self.after_clone)
             if self.read_only:
                 instructions += "\nREAD ONLY: only inspect and reply. Report findings and proposed steps, never modifications. Ignore write instructions."
                 response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
@@ -988,6 +1018,9 @@ class ProjectTaskWorker(QThread):
                             or not isinstance(result.get("changes"), list)
                             or (result.get("kind") == "proposal" and not result["changes"])):
                         raise OllamaResponseError("The response did not contain a usable proposal. No changes were applied.", "invalid_shape", result.get("_ollama", {}))
+                    if any(c.get("operation") == "create" and not isinstance(c.get("new_text"), str)
+                           for c in result["changes"]):
+                        raise OllamaResponseError("Falta new_text en la creación.", "missing_content", result.get("_ollama", {}))
                     if (not attempt and not self.read_only and result["kind"] == "proposal"
                             and all(c.get("operation") == "delete" for c in result["changes"])
                             and re.search(r"(?i)\b(?:crea\w*|create|genera\w*|generate)\b", self.prompt)):
@@ -1012,7 +1045,7 @@ class ProjectTaskWorker(QThread):
                         raise
                     self.reset_text.emit()
                     self.progress.emit("The proposal was incomplete or invalid. Retrying with a compact format (1/1)…")
-                    messages.append({"role": "user", "content": "The previous response could not be validated. Return only the requested schema, a brief message, and compact operations. Use replace_all for global literal edits; do not copy whole files. If you cannot prepare a safe operation, reply with kind=reply, explain the limitation, and use an empty changes array."})
+                    messages.append({"role": "user", "content": f"Validation failed ({exc.code}). Provide new_text for every create operation. The previous response could not be validated. Return only the requested schema, a brief message, and compact operations. Use replace_all for global literal edits; do not copy whole files. If you cannot prepare a safe operation, reply with kind=reply, explain the limitation, and use an empty changes array."})
             if self.read_only and (result["kind"] != "reply" or result["changes"]):
                 raise FileAccessError("Background tasks are read-only. No changes applied.")
             metadata = result.get("_ollama", {})
@@ -1094,7 +1127,28 @@ class ProjectTaskWorker(QThread):
                     result.update(kind="reply", message="Already created.", changes=[], _creation_verified=True)
                     self.completed.emit(result)
                     return
-                result["_plan"] = self.files.prepare_changes(result.get("changes"), result.get("message") or "Changes", self.progress.emit)
+                try:
+                    result["_plan"] = self.files.prepare_changes(result["changes"], result["message"] or "Changes", self.progress.emit)
+                except FileAccessError as exc:
+                    if (self.isInterruptionRequested() or not str(exc).startswith(("Conflict in ", "The proposed edit introduces syntax"))
+                            or not all(c["operation"] in {"replace", "patch"} for c in result["changes"])):
+                        raise
+                    # Correct a bad diff once, keeping the target set fixed and preserving the original intent.
+                    self.progress.emit("El parche falló. Revisando el contexto y corrigiéndolo una vez…")
+                    previous_changes = result["changes"]
+                    retry = self.client.chat(messages + [{"role": "user", "content":
+                        f"Local preview failed: {str(exc)[:300]}. Return corrected patches for exactly the same files. "
+                        "Match existing source exactly. No new operations. Use the original request and the local context."}],
+                        self.model, self.context_tokens, schema=checkout_schema("edit"), on_progress=self.progress.emit)
+                    corrected = retry.get("changes", [])
+                    if (self.isInterruptionRequested() or retry.get("kind") != "proposal" or corrected == previous_changes
+                            or len(corrected) != len(previous_changes)
+                            or any(c.get("operation") not in {"replace", "patch"} or c.get("path") != prior["path"]
+                                   for c, prior in zip(corrected, previous_changes))):
+                        raise
+                    self.diagnostic.emit({"code":"complete", **retry.get("_ollama", {})})
+                    result["changes"] = corrected
+                    result["_plan"] = self.files.prepare_changes(corrected, result["message"] or "Changes", self.progress.emit)
                 self.progress.emit(f"Proposal validated: {len(result['_plan'].diffs)} paths in preview")
             if self.ledger and result.get("kind") == "reply":
                 self.ledger.state["status"] = "awaiting_instruction"
@@ -2422,6 +2476,12 @@ class ChatWindow(QMainWindow):
                 or ("github.com/" in prompt.casefold() and re.search(r"(?i)\bclon\w*", prompt))):
             self._start_clone_request(prompt)
             return
+        if re.match(r"(?i)^(?:paso\s+|step\s+)?1[.):-]\s+", prompt):
+            steps = checkout_steps(prompt)
+            if len(steps) > 1:
+                self._checkout_run = {"steps": steps, "index": 0, "plan": None}
+                self._next_checkout_step()
+                return
         self._start_project_request(prompt)
 
     def _start_project_request(self, prompt, *, checkouts=()):
@@ -2472,7 +2532,8 @@ class ChatWindow(QMainWindow):
                                         self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
         self.worker.after_clone = bool(checkouts)
         self.worker.task_store = (self.workspace, self.chat["id"])
-        if self.chunk_tasks and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
+        from ProjectRename import requested_brand
+        if self.chunk_tasks and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
             if not scopes:
                 scopes = [self.files.working_root]
@@ -2743,6 +2804,14 @@ class ChatWindow(QMainWindow):
             self._checkout_run = None
             return
         plan = run["plan"]
+        if plan is None:
+            if run["index"] >= len(run["steps"]):
+                self._checkout_run = None
+                return
+            step = run["steps"][run["index"]]
+            run["index"] += 1
+            self._start_project_request(step)
+            return
         projects = []
         self.files.blocked_checkouts = tuple(plan.blocked)
         for project in plan.ready:
@@ -3016,11 +3085,25 @@ class ChatWindow(QMainWindow):
                 self.current_message.preview.finish(f"Changes applied · {len(applied)} paths")
         report = (self.history._last() or {}).get("validation", {})
         self._set_final(f"**Changes applied**\n\n- {len(applied)} paths affected; {report.get('replacements', 0)} {report.get('count_kind', 'literal matches')} updated.\n- Syntax: {len(report.get('syntax_passed', []))} files passed.\n- Types and project tests: not run (execution policy). Behavior not verified.\n- Backups saved; Edit → Undo recovers the logical operation.\n\n{names}")
+        if "renamed" in report:
+            total = report["total"]
+            done = report["renamed"] + report["already"]
+            detail = (f"**{report['brand']} · {done}/{total} funciones**\n\n"
+                      f"- {report['scanned']} archivos analizados, {len(applied)} modificados y verificados.\n"
+                      f"- {report['renamed']} nombres actualizados, {report['already']} ya listos.\n"
+                      f"- {report['replacements']} ubicaciones. Se mantienen alias de compatibilidad.\n"
+                      f"- Paquete actualizado: {'sí' if report['package'] else 'sin cambios'}.\n"
+                      "Respaldo en Versions. Pruebas del proyecto pendientes.")
+            if report["skipped"]:
+                detail += "\n\nPendientes por conflicto: " + ", ".join(report["skipped"][:15])
+            self._set_final(detail)
+        if report.get("document"):
+            self._set_final(f"✓ HTML validado. Archivo guardado y verificado en {report['document']}.")
         if report.get("reference_review"):
             self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")
         self._batch_success = True
-        if not self._ledger_running and not self._remaining_batches:
+        if not self._ledger_running and not self._remaining_batches and not report.get("skipped"):
             self._checkout_verified()
         if self._ledger_running and self.active_task and self.active_task.verification_error:
             self._set_final("The block changes were applied and backed up, but verification did not finish:\n\n" + self.active_task.verification_error)

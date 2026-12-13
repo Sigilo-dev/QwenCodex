@@ -2,6 +2,14 @@
 
 Windows desktop coding assistant with PySide6, Python 3.11+ and local Ollama inference. The default model is [DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic](https://huggingface.co/mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF), quantization Q5_K_M. The Ollama name is `qwencodex-deepseek:q5_k_m`.
 
+## Project workflows in 0.5.0
+
+- **One-file HTML** — Try "Crea en mi escritorio una web de Gush en un solo archivo HTML con CSS y JS". Windows supplies the desktop path. The model writes a document in memory, independently of the JSON tool protocol. The app checks page structure, inline scripts and anchor targets and retries invalid drafts up to twice. It verifies the saved bytes. These static checks do not guarantee browser behavior or accurate copy.
+- **Project-wide JS and TS names** — Try "Clona https://github.com/rbbydotdev/photocn y renombra todas las funciones de la fork con el prefijo bend-photo". The compiler indexes named function declarations, named function expressions and directly assigned arrow functions. Hooks keep their use prefix. Existing public names remain available for callers. Class methods, object methods, anonymous callbacks, generated artifacts and string-based references are outside the rename. A fork request can also rename a matching workspace package and update its imports. It does not publish a fork or rename the checkout directory. Check the diff and run the project's own tests before release.
+- **Sequential work** — Use one numbered instruction per line starting with "1. Crea ...", "2. Modifica ...". Each step gets a fresh view of local files after the preceding change is applied. A rejected or failed write stops the sequence. A conflicting text patch gets one repair attempt on the original targets.
+
+For local development, run npm ci --prefix Compiler --ignore-scripts before testing. The Windows build packages TypeScript 5.9.3. Bulk function renaming uses Node.js installed in the default Program Files location. It runs the fixed local helper over virtual files without running code from the selected project.
+
 ## Install from source
 
 Install Git for Windows, Python and [Ollama for Windows](https://ollama.com/download/windows). Start Ollama on 127.0.0.1:11434 and run these commands from the checkout.
@@ -73,7 +81,7 @@ The chosen mode is stored locally. Path grants are scoped to the task; temporary
 
 ## File changes, preview, and recovery
 
-Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. Existing destinations are not overwritten; the working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Text edits exclude binaries. To copy bytes or a directory tree, ask for one source and an exact new destination with an existing parent, e.g. `Copy src to src-backup`. The copy preserves empty folders. Trees containing symlinks, junctions, .git, node_modules, .venv or protected storage are rejected. Undo checks for changes before removing the copy.
+Supported operations include literal replacements, context-checked patches, text-file creation, file rename/move, empty-folder creation, and guarded folder rename/move. In review modes, existing destinations are preserved. The working folder can be moved with authorization, a complete backup (including Git metadata) and undo. File text is limited to 64 MB per file and folder operations to 2 GB. Text edits exclude binaries. To copy bytes or a directory tree, ask for one source and an exact new destination with an existing parent, e.g. `Copy src to src-backup`. The copy preserves empty folders. Trees containing symlinks, junctions, .git, node_modules, .venv or protected storage are rejected. Undo checks for changes before removing the copy.
 
 Full access supports overwriting files, creating missing parent folders and removing requested groups of files or project subfolders. Each batch has a verified backup. Folder removal archives the original on the same volume as Versions. Use Versions → Undo last change once per batch. Review mode is the default on new installations.
 
@@ -97,6 +105,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.4.6.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
+Install Inno Setup to build the distributable, then run `Build_Installer.ps1`. It creates `dist/QwenCodex/QwenCodex.exe` and `release/QwenCodex-Setup-0.5.0.exe`. The installer does not include model weights unless you explicitly choose to copy a local model during installation.
 
 Review [SECURITY.md](SECURITY.md) for the editable harness instructions, validation controls, tests, and limitations. These application checks are not a Windows OS sandbox or an independent security audit.

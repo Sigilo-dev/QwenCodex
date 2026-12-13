@@ -1,5 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+& npm.cmd ci --prefix Compiler --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw 'TypeScript installation failed.' }
 $qwenPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 & $qwenPython -m pip install -r BuildRequirements.txt
 if ($LASTEXITCODE -ne 0) { throw 'Could not install PyInstaller.' }
@@ -10,7 +12,7 @@ $qwenOriginalPath = $env:PATH
 try {
     # Never resolve ICU/UCRT from Poppler, libheif or another developer toolchain.
     $env:PATH = "$PSScriptRoot\.venv\Scripts;$qwenBasePython;$qwenBasePython\DLLs;$env:SystemRoot\System32;$env:SystemRoot"
-    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenCodex --icon 'QwenCodex.ico' --add-data 'QwenCodex.ico:.' --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' --add-data 'Assets/Icons:Assets/Icons' Main.py
+    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenCodex --icon 'QwenCodex.ico' --add-data 'QwenCodex.ico:.' --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' --add-data 'Assets/Icons:Assets/Icons' --add-data 'Compiler/rename.cjs:Compiler' --add-data 'Compiler/node_modules/typescript/lib/typescript.js:Compiler/node_modules/typescript/lib' --add-data 'Compiler/node_modules/typescript/LICENSE.txt:Compiler/node_modules/typescript' --add-data 'Compiler/node_modules/typescript/ThirdPartyNoticeText.txt:Compiler/node_modules/typescript' Main.py
 if ($LASTEXITCODE -ne 0) { throw 'Could not package the application.' }
 } finally {
     $env:PATH = $qwenOriginalPath

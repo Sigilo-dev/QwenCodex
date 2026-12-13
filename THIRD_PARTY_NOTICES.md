@@ -10,3 +10,8 @@ Qwen Codex bundles Python, PySide6/Qt, Shiboken, and the PyInstaller bootloader.
 The installer does not bundle Qwen weights or Ollama. It can copy an existing local engine/model selected by the user. Their licenses and terms remain those of the original engine and model.
 
 Repository Intelligence bundles the MIT-licensed Tree-sitter Python binding and Python, JavaScript, TypeScript, JSON, HTML, CSS, C and C++ grammar wheels pinned in Requirements.txt. Original copyright and license texts from each wheel are included under `Licenses/tree_sitter*.dist-info`. Sources: https://github.com/tree-sitter/py-tree-sitter and https://github.com/tree-sitter. Optional installed ripgrep and language servers retain their own licenses; they are not redistributed by this installer. Other coding applications listed in RepositoryIntelligence.md are conceptual references only.
+
+## TypeScript 5.9.3
+
+Copyright Microsoft Corporation. Distributed under Apache License 2.0.
+The installer bundles the TypeScript compiler library, LICENSE.txt and ThirdPartyNoticeText.txt under _internal/Compiler/node_modules/typescript. Source is available at https://github.com/microsoft/TypeScript/tree/v5.9.3.

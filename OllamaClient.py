@@ -87,6 +87,7 @@ class OllamaClient:
         on_text: Callable[[str], None] | None = None,
         schema: dict | None = None,
         on_progress: Callable[[str], None] | None = None,
+        *, document=False,
     ) -> dict:
         self.cancelled.clear()
         body = {
@@ -102,6 +103,9 @@ class OllamaClient:
             },
             "keep_alive": "5m",
         }
+        if document:
+            body.pop("format")
+            body["options"]["num_predict"] = max(512, min(12000, num_ctx - 1536))
         request = urllib.request.Request(
             f"{self.base_url}/api/chat",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -174,6 +178,8 @@ class OllamaClient:
             )
         if not raw_text:
             raise OllamaError("Ollama terminó sin devolver contenido.")
+        if document:
+            return {"content": raw_text, "_ollama": metadata}
         try:
             result = json.loads(raw_text)
         except ValueError:
