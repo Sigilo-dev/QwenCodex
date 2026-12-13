@@ -123,7 +123,7 @@ def test_inline_review_waits_keeps_external_grant_and_restores_saved_diff(tmp_pa
         time.sleep(0.005)
     assert not window._busy()
     assert path.read_bytes() == b"New()\n" and len(window.history.entries) == 1
-    assert "1 paths affected" in window.current_message.text
+    assert "Actualicé" in window.current_message.text and str(path) in window.current_message.text
     chat_id = window.chat["id"]
     messages = store.load_chat(chat_id)["messages"]
     assert messages[-1]["version_id"] == window.history.entries[-1]["id"]

@@ -859,7 +859,7 @@ class DiffPreviewPanel(QFrame):
         self.file_selector.currentIndexChanged.connect(show_diff)
         self.wrap_check.toggled.connect(lambda checked: self.diff.setLineWrapMode(
             QPlainTextEdit.LineWrapMode.WidgetWidth if checked else QPlainTextEdit.LineWrapMode.NoWrap))
-        hint = QLabel("Review the diff before applying. Python will verify hashes and save backups.")
+        hint = self.review_hint = QLabel("Revisa los cambios antes de aplicarlos. Se guardará una copia de seguridad.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addWidget(self.diff, 1)
@@ -893,6 +893,7 @@ class DiffPreviewPanel(QFrame):
     def finish(self, status: str, *, collapse=True):
         self.buttons.setEnabled(False)
         self.buttons.hide()
+        self.review_hint.hide()
         self.toggle.setText(status)
         self.toggle.setProperty("iconName", "chevron-down")
         self.toggle.setIcon(line_icon("chevron-down"))
@@ -958,12 +959,20 @@ class ProjectTaskWorker(QThread):
         self.after_clone = False
         self.compact_documents = False
         self.deliveries = None
+        self.saved_files = {}
+        self.last_folder = None
         self.edit_target = None
         self.model_limit = 0
 
     def run(self):
         try:
-            creation = None if self.read_only or self.after_clone else parse_file_creation_intent(self.prompt)
+            from Documents import information_only, status_question, validation_target, status_report
+            question = not self.after_clone and information_only(self.prompt)
+            if question and not self.read_only and status_question(self.prompt):
+                target = validation_target(self.prompt, self.requested_paths, self.deliveries, self.files.working_root)
+                self.completed.emit(dict(kind="reply", message=status_report(self, target), changes=[]))
+                return
+            creation = None if self.read_only or question or self.after_clone else parse_file_creation_intent(self.prompt)
             literal_creation = creation is not None and creation.literal_text is not None
             if not self.read_only and not literal_creation:
                 from Documents import page_target, generate_page
@@ -975,7 +984,7 @@ class ProjectTaskWorker(QThread):
                         path = validation_target(self.prompt, self.requested_paths, self.deliveries, self.files.working_root)
                         self.completed.emit(dict(kind="reply", message=validation_report(self, path), changes=[]))
                         return
-                    editing = self.edit_target or edit_target(self.prompt, self.requested_paths,
+                    editing = None if question else self.edit_target or edit_target(self.prompt, self.requested_paths,
                                                               self.deliveries, self.files.working_root)
                     if editing:
                         proposal = edit_file(self, editing)
@@ -987,7 +996,7 @@ class ProjectTaskWorker(QThread):
                         self.edit_target = editing
                     action, target, original = (None, None, None) if editing else follow_up(
                         self.prompt, self.previous, self.deliveries, self.files.working_root, self.requested_paths)
-                    if action:
+                    if action and not (question and action == "retry"):
                         target = self.files.require_task_scope(target)
                         if action != "retry" or target.exists():
                             message = describe_file(target)
@@ -1014,7 +1023,7 @@ class ProjectTaskWorker(QThread):
                         self.diagnostic.emit(dict(result.get("_ollama", {}), code="complete"))
                         self.completed.emit(dict(kind="reply", message=result["message"], changes=[]))
                         return
-                brand = requested_brand(self.prompt)
+                brand = None if question else requested_brand(self.prompt)
                 if brand and len(self.requested_paths) <= 1:
                     root = Path(self.requested_paths[0]) if self.requested_paths else self.files.working_root
                     if root and root.is_dir():
@@ -1028,7 +1037,7 @@ class ProjectTaskWorker(QThread):
                             self.completed.emit(dict(kind="proposal", message=plan.label, _plan=plan,
                                                      changes=[dict(operation="rename_symbols", path=str(root))]))
                             return
-                target = page_target(self.prompt, self.files.working_root, self.requested_paths)
+                target = None if question else page_target(self.prompt, self.files.working_root, self.requested_paths)
                 if target:
                     target = self.files.require_task_scope(target)
                     if not target.parent.is_dir():
@@ -1055,7 +1064,7 @@ class ProjectTaskWorker(QThread):
                     "return a proposal for requested changes. Never claim edits were applied. "
                     "Do not infer permission to edit an original if the user requested a separate copy."
                 )
-            if self.files.full_access and not self.read_only:
+            if self.files.full_access and not self.read_only and not question:
                 instructions = instructions.replace("exact file explicitly named by the user", "exact requested file or subfolder")
                 instructions = instructions.replace(" and the user explicitly names the file", "")
                 instructions = instructions.replace(" (alone, never overwrite)", "").replace(" with existing parent", "")
@@ -1074,7 +1083,12 @@ class ProjectTaskWorker(QThread):
                 instructions += "\nThe user explicitly asked for a file. Propose one create operation at the requested file path and include its new_text."
             else:
                 response_schema = checkout_schema(self.prompt, self.files.full_access, narrow=self.after_clone)
-            if self.read_only:
+            instructions += (
+                "\nAnswer in the user's language. Lead with the result or direct answer. Use simple verbs and short "
+                "paragraphs. For routine replies use 1-3 sentences. Give details when asked. Mention the exact file "
+                "once if relevant. Separate confirmed actions from suggestions and untested behavior. Never invent "
+                "a test, a backup or a new path. Avoid protocol, internal steps and filler.")
+            if self.read_only or question:
                 instructions += "\nREAD ONLY: only inspect and reply. Report findings and proposed steps, never modifications. Ignore write instructions."
                 response_schema = copy.deepcopy(TASK_RESPONSE_SCHEMA)
                 response_schema["properties"]["kind"]["enum"] = ["inspect", "reply"]
@@ -1091,7 +1105,7 @@ class ProjectTaskWorker(QThread):
             if max_chars < 1500:
                 raise FileAccessError("The request exceeds the available context. Shorten it or start another chat.")
             deletion_roots = [self.files.require_authorized(p) for p in self.requested_paths] or [self.files.working_root]
-            verified = {} if self.read_only or creation else self.files.deletion_snapshots(self.prompt, deletion_roots)
+            verified = {} if self.read_only or question or creation else self.files.deletion_snapshots(self.prompt, deletion_roots)
             snapshots = dict(verified)
             context_paths = self.requested_paths
             if self.after_clone and not self.ledger:
@@ -1174,7 +1188,7 @@ class ProjectTaskWorker(QThread):
                     if any(c.get("operation") == "create" and not isinstance(c.get("new_text"), str)
                            for c in result["changes"]):
                         raise OllamaResponseError("Falta new_text en la creación.", "missing_content", result.get("_ollama", {}))
-                    if (not attempt and not self.read_only and result["kind"] == "proposal"
+                    if (not attempt and not self.read_only and not question and result["kind"] == "proposal"
                             and all(c.get("operation") == "delete" for c in result["changes"])
                             and re.search(r"(?i)\b(?:crea\w*|create|genera\w*|generate)\b", self.prompt)):
                         kept, skipped = self.files.filter_deletions(result["changes"], verified, self.prompt, snapshots)
@@ -1214,6 +1228,9 @@ class ProjectTaskWorker(QThread):
                     or self.files.require_task_scope(item.get("path", "")) != self.edit_target
                     for item in result["changes"])):
                 raise FileAccessError(f"No recibí una edición válida de `{self.edit_target}`. No cambié el archivo.")
+            if question and not self.read_only and (result["kind"] != "reply" or result["changes"]):
+                self.completed.emit(dict(kind="reply", message="No pude confirmar la respuesta. No modifiqué ningún archivo.", changes=[]))
+                return
             if self.read_only and (result["kind"] != "reply" or result["changes"]):
                 raise FileAccessError("Background tasks are read-only. No changes applied.")
             metadata = result.get("_ollama", {})
@@ -2645,7 +2662,8 @@ class ChatWindow(QMainWindow):
                 "The instruction exceeds the available context. Shorten the prompt or increase the context in Context settings.",
             )
             return
-        if parse_file_creation_intent(prompt) is not None:
+        from Documents import information_only
+        if information_only(prompt) or parse_file_creation_intent(prompt) is not None:
             self._start_project_request(prompt)
             return
         if (re.search(r"(?i)\b(?:clona(?:r|me|los|las|lo|la)?|clon[eé]s?|cloning|clonando|clón[aá]\w*)\b", prompt)
@@ -2665,7 +2683,9 @@ class ChatWindow(QMainWindow):
         # destination (and every sibling repository) as the requested edit scope.
         self._remaining_batches = []
         self._omitted_delete = False
-        creation = None if checkouts else parse_file_creation_intent(prompt)
+        from Documents import information_only
+        inquiry = not checkouts and information_only(prompt)
+        creation = None if checkouts or inquiry else parse_file_creation_intent(prompt)
         if checkouts:
             paths = list(map(str, checkouts))
         elif creation:
@@ -2719,10 +2739,19 @@ class ChatWindow(QMainWindow):
             if msg["role"] == "user":
                 user_index += 1
             entry = versions.get(msg.get("version_id"))
+            if entry:
+                for item in entry.get("after", []):
+                    if item.get("sha256"):
+                        self.worker.saved_files[Path(item["path"])] = dict(
+                            sha256=item["sha256"], state=entry["state"],
+                            created=not any(b.get("sha256") and b["path"] == item["path"] for b in entry["before"]))
+                self.worker.last_folder = None
             if entry and (path := entry.get("validation", {}).get("document")):
                 self.worker.deliveries[user_index] = path
             elif entry and (entry.get("directory") or {}).get("operation") == "mkdir":
-                # Folder creation does not supersede a file delivered earlier in the chat.
+                if self.worker.deliveries and entry["state"] == "applied":
+                    latest = self.worker.deliveries[max(self.worker.deliveries)]
+                    self.worker.last_folder = (Path(latest), entry["directory"]["path"])
                 continue
             elif entry:
                 files = [item["path"] for item in entry.get("after", []) if item.get("sha256")]
@@ -2730,7 +2759,7 @@ class ChatWindow(QMainWindow):
                     self.worker.deliveries[user_index] = files[0]
                 else:
                     self.worker.deliveries.clear()
-        if not checkouts and not creation:
+        if not checkouts and not creation and not inquiry:
             from Documents import edit_target
             self.worker.edit_target = edit_target(prompt, paths, self.worker.deliveries, self.files.working_root)
         self.worker.after_clone = bool(checkouts)
@@ -2740,8 +2769,7 @@ class ChatWindow(QMainWindow):
         self.client.on_thinking = self.worker.thinking_chunk.emit if self.show_local_thinking else None
         self.worker.task_store = (self.workspace, self.chat["id"])
         from ProjectRename import requested_brand
-        from Documents import validation_request
-        if self.chunk_tasks and not validation_request(prompt) and not self.worker.edit_target and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
+        if self.chunk_tasks and not inquiry and not self.worker.edit_target and creation is None and not requested_brand(prompt) and (re.search(r"(?i)renombr|reemplaz|referenci|naming", prompt) or self.files._literal_to_replace(prompt)):
             scopes = [self.files.require_authorized(path) for path in paths if Path(path).exists()]
             if not scopes:
                 scopes = [self.files.working_root]
@@ -3314,12 +3342,19 @@ class ChatWindow(QMainWindow):
             self.current_message.version_id = self.history._last()["id"]
             self.current_message.version_ids = list(dict.fromkeys([*getattr(self.current_message, "version_ids", []), self.current_message.version_id]))
             if self.current_message.preview:
-                self.current_message.preview.finish(f"Changes applied · {len(applied)} paths")
+                self.current_message.preview.finish("Ver cambios aplicados")
         report = (self.history._last() or {}).get("validation", {})
-        self._set_final(f"**Changes applied**\n\n- {len(applied)} paths affected; {report.get('replacements', 0)} {report.get('count_kind', 'literal matches')} updated.\n- Syntax: {len(report.get('syntax_passed', []))} files passed.\n- Types and project tests: not run (execution policy). Behavior not verified.\n- Backups saved; Edit → Undo recovers the logical operation.\n\n{names}")
-        if len(applied) == 1 and Path(applied[0]).is_dir():
-            self._set_final(f"Comprobé la carpeta `{applied[0]}`. Esta operación afectó a la carpeta. "
-                            "No he verificado ningún archivo dentro de ella.")
+        entry = self.history._last() or {}
+        directory = entry.get("directory") or {}
+        if directory.get("operation") == "mkdir":
+            self._set_final(f"Creé la carpeta `{directory['path']}`.")
+        elif len(applied) == 1:
+            path = applied[0]
+            existed = any(b.get("sha256") and b["path"] == str(path) for b in entry.get("before", []))
+            action = "Eliminé" if not Path(path).exists() else "Actualicé" if existed else "Creé"
+            self._set_final(f"{action} `{path}`. Puedes deshacer el cambio desde Edit → Undo.")
+        else:
+            self._set_final(f"**Apliqué cambios en {len(applied)} rutas.**\n\n{names}\n\nPuedes deshacerlos desde Edit → Undo.")
         if "renamed" in report:
             total = report["total"]
             done = report["renamed"] + report["already"]
@@ -3333,10 +3368,10 @@ class ChatWindow(QMainWindow):
                 detail += "\n\nPendientes por conflicto: " + ", ".join(report["skipped"][:15])
             self._set_final(detail)
         if report.get("document"):
-            self._set_final(f"Guardé el HTML y validé su estructura en `{report['document']}`. Puedes pedirme que lo abra.")
+            self._set_final(f"Guardé `{report['document']}` y validé la estructura HTML.")
         if report.get("edited_file"):
-            self._set_final(f"Actualicé y verifiqué `{report['edited_file']}`.\n\n{report['edit_summary']}\n\n"
-                            f"Reemplazos aplicados: {report['replacements']}. Guardé la versión anterior en Versions.")
+            self._set_final(f"{report['edit_summary']}\n\nGuardé los cambios en `{report['edited_file']}`. "
+                            "La versión anterior está en Versions.")
         if report.get("reference_review"):
             self._set_final("**Applied; reference validation pending**\n\n" + names + "\n\n" + "\n".join("- " + value for value in report["reference_review"][:5]) + "\n\nBackups saved. Types, tests and behavior were not verified.")
         self._remember("Changes applied.")
@@ -3393,9 +3428,9 @@ class ChatWindow(QMainWindow):
 
     def _failed(self, message: str):
         draft = self._stream_buffer.strip()
-        text = f"**Request not completed**\n\n{message}"
+        text = message if message.startswith("No pude") else f"**No pude completar la solicitud.**\n\n{message}"
         if draft:
-            text += f"\n\n**Unapplied draft**\n\n{draft}\n\nThe progress text was preliminary; no complete, validated proposal was received."
+            text += f"\n\n**Borrador sin aplicar**\n\n{draft}"
         self._set_final("Request stopped. No changes were applied." if self.cancelled else text)
         self._remember("The request was not completed.")
 

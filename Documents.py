@@ -620,6 +620,70 @@ class PatchConflict(FileAccessError):
         self.hint = hint
 
 
+def status_question(prompt):
+    """Recognize retrospective questions even with missing accents or a typo."""
+    from difflib import SequenceMatcher
+    import unicodedata
+    text = "".join(c for c in unicodedata.normalize("NFD", prompt.lower())
+                   if not unicodedata.combining(c))
+    words = re.findall(r"[a-z]+", text)
+    if not words:
+        return False
+    if re.search(r"\b(?:hiciste|hicistes|hicieron|aplicaste|guardaste|terminaste|completaste|"
+                 r"modificaste|cambiaste|actualizaste|validaste|corregiste|arreglaste|implementaste|"
+                 r"has (?:hecho|guardado|aplicado|terminado)|did you|have you)\b", text):
+        return True
+    if re.search(r"\b(?:cambios|ediciones|modificaciones|archivo|tarea|trabajo|lo)\b", text):
+        if any(SequenceMatcher(None, word, "hiciste").ratio() >= .70
+               for word in words[:6] if word.startswith("h") and word.endswith("te")):
+            return True
+    return bool(re.search(
+        r"\b(?:se (?:hicieron|aplicaron|guardaron|realizaron|guardo|aplico)|"
+        r"(?:esta|estan|quedo|quedaron|fue|fueron) (?:ya )?(?:list[oa]s?|hech[oa]s?|"
+        r"aplicad[oa]s?|guardad[oa]s?|terminad[oa]s?|completad[oa]s?)|"
+        r"que (?:paso|cambio|cambios hubo)|ya quedo|hubo cambios|como va la tarea)\b", text))
+
+
+def information_only(prompt):
+    """Questions about existing work must not authorize proposals, even in full access."""
+    if status_question(prompt) or validation_request(prompt):
+        return True
+    if "?" in prompt and not re.search(
+            r"(?i)\b(?:puedes|podr[ií]as|haz\w*|crea\w*|edita\w*|modifica\w*|cambia\w*|agrega\w*|"
+            r"a[nñ]ade\w*|corrige\w*|clona\w*|borra\w*|elimina\w*|guarda\w*|copia\w*|renombra\w*|"
+            r"can|could|please|create|write|edit|delete|fix|add|move|copy|rename)\b", prompt):
+        return True
+    return bool(re.match(
+        r"(?i)^\s*¿?\s*(?:qu[eé]|por\s*qu[eé]|c[oó]mo|cu[aá]ndo|cu[aá]nt[oa]s?|"
+        r"cu[aá]l(?:es)?|expl[ií]ca(?:me)?|what|why|how|when|which)\b", prompt))
+
+
+def status_report(worker, target):
+    from FileOperations import sha256
+    if target is None:
+        return "No tengo un archivo concreto para comprobar. Indícame su nombre o ruta."
+    target = worker.files.require_task_scope(target)
+    if not target.is_file():
+        reason = "es una carpeta" if target.is_dir() else "no existe"
+        return f"No pude confirmar los cambios. `{target}` {reason}."
+    worker.progress.emit(f"Comparando {target.name} con la versión guardada…")
+    actual = sha256(worker.files.read_bytes(target))
+    record = worker.saved_files.get(target)
+    if not record:
+        answer = "El archivo existe, pero no tengo una versión guardada en este chat para comparar."
+    elif record["state"] != "applied":
+        answer = "La última edición registrada ya no figura como aplicada."
+    elif record["sha256"] != actual:
+        answer = "El archivo cambió desde la última versión guardada en este chat. No puedo confirmar qué cambios siguen presentes."
+    elif record["created"]:
+        answer = "El archivo coincide con la versión que creé. No hay una edición posterior registrada."
+    else:
+        answer = "La última edición guardada en este chat sigue en el archivo."
+    if worker.last_folder and target == worker.last_folder[0]:
+        answer = f"La última operación creó la carpeta `{worker.last_folder[1]}`. No editó `{target.name}`.\n\n" + answer
+    return f"{answer}\n\n`{target}`"
+
+
 def validation_request(prompt):
     """A standalone verification must never enter the write-capable model loop."""
     if re.search(r"(?i)\b(?:edita|cambia|modifica|agrega|crea|genera|corrige|arregla|repara|fix|edit|update)\w*\b", prompt):
@@ -694,8 +758,7 @@ def validation_report(worker, target, *, unchanged=None):
     if errors:
         return prefix + "\n\nDetecté errores de sintaxis en " + ", ".join(dict.fromkeys(errors)) + "."
     details = ", ".join(dict.fromkeys(passed))
-    return (prefix + f"\n\nNo detecté errores de sintaxis en {details}. "
-            "No ejecuté el archivo ni comprobé su comportamiento.")
+    return f"{prefix}\n\nSintaxis correcta en {details}. No probé el funcionamiento."
 
 
 def edit_file(worker, target):

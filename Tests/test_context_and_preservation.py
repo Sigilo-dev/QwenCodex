@@ -96,7 +96,7 @@ def test_tokens_even_on_validation_failure_and_preserving_unrequested_deletes(tm
         assert previews == 2 and (docs/"new.md").read_text() == "ok"
         assert "Conservé LICENSE" in str(window.conversation)
     else:
-        assert "Request not completed" in str(window.conversation)
+        assert "No pude completar la solicitud" in str(window.conversation)
     first = window.chat["id"]
     window.new_chat()
     assert "Última consulta —" in window.context_label.text()

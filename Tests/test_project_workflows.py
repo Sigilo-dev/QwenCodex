@@ -333,3 +333,50 @@ def test_validation_without_target_never_creates_anything(window, monkeypatch):
     run_prompt(window, "Valida missing.html")
     assert "no existe" in w.conversation[-1]["content"]
     assert not w.history.entries
+
+
+@pytest.mark.parametrize("prompt", [
+    "Hcisite los cambios entonces?", "¿Hiciste los cambios?", "Ya lo hiciste?",
+    "¿Se aplicaron los cambios?", "Guardaste el archivo?", "Did you make the changes?",
+    "¿Qué cambió?", "Ya quedó?", "¿Está listo?",
+])
+def test_retrospective_question_does_not_allow_changes(prompt):
+    assert Documents.status_question(prompt)
+    assert Documents.information_only(prompt)
+
+
+def test_status_after_backup_never_invents_new_directory(window, monkeypatch):
+    _, w = window
+    root = w.files.working_root
+    target = root / "calendar.txt"
+    target.write_text("old")
+    backup = root / "v4"
+    def chat(*args, **kwargs):
+        if kwargs.get("schema") == Documents.EDIT_SCHEMA:
+            return dict(summary="Cambié el texto.", edits=[dict(old_text="old", new_text="new")])
+        return dict(kind="proposal", message="mkdir", changes=[dict(operation="mkdir", path=str(backup))])
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, "Modifica calendar.txt")
+    assert target.read_text() == "new"
+    run_prompt(window, "Crea una carpeta v4")
+    assert backup.is_dir()
+    monkeypatch.setattr(w.client, "chat", lambda *a, **kw: pytest.fail("status must not call model"))
+    run_prompt(window, "Hcisite los cambios entonces?")
+    reply = w.conversation[-1]["content"]
+    assert "v4" in reply and "sigue en el archivo" in reply
+    target.write_text("external")
+    run_prompt(window, "¿Hiciste los cambios?")
+    assert "cambió desde" in w.conversation[-1]["content"]
+    assert target.read_text() == "external" and len(w.history.entries) == 2
+
+
+def test_informational_query_rejects_model_writes_in_full_access(window, monkeypatch):
+    _, w = window
+    path = w.files.working_root / "v5"
+    def chat(*args, **kwargs):
+        assert kwargs["schema"]["properties"]["changes"]["maxItems"] == 0
+        return dict(kind="proposal", message="mkdir", changes=[dict(operation="mkdir", path=str(path))])
+    monkeypatch.setattr(w.client, "chat", chat)
+    run_prompt(window, "¿Cómo funciona este calendario?")
+    assert not path.exists() and not w.history.entries
+    assert "No modifiqué" in w.conversation[-1]["content"]
