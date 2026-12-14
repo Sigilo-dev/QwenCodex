@@ -139,3 +139,59 @@ def test_git_and_private_data_remain_protected_in_all_access_modes(tmp_path):
     assert not needs_approval("full", directory=True)
     assert all(needs_approval(mode, external=True) for mode in ("ask", "auto"))
     assert not needs_approval("full", external=True)
+
+def test_repository_assets_named_models_survive_copy_verification_and_undo(tmp_path):
+    from FileOperations import tree_fingerprint
+    from RepositoryJobs import Fork
+    from types import SimpleNamespace
+
+    root, files, history = service(tmp_path)
+    source = root / "three.js"
+    asset = source / "examples" / "models" / "mesh.gltf"
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(b"original model fixture")
+    (source / ".Git").mkdir()
+    (source / ".Git" / "config").write_text("metadata")
+    (source / "NODE_MODULES").mkdir()
+    target = root / "bend-3d"
+    job = Fork(source, target, "bend-3d", "Copy repository assets", "test")
+    worker = SimpleNamespace(files=files, progress=SimpleNamespace(emit=lambda _: None),
+                             isInterruptionRequested=lambda: False)
+    outcome = job.run(worker, "Copia de trabajo", [])
+    files.apply_changes(outcome["_plan"], history)
+    copy = history.entries[0]["directory"]
+    assert "examples/models/mesh.gltf" in copy["fingerprint"]
+    assert "Copia verificada" in job.verify(copy, history.entries)["message"]
+    assert list(files.iter_directories([target]))
+    assert files.require_authorized(target / asset.relative_to(source)).read_bytes() == asset.read_bytes()
+    assert not (target / ".Git").exists() and not (target / "NODE_MODULES").exists()
+    assert tree_fingerprint(target) == tree_fingerprint(source, clean_checkout=True)
+    files.undo(history)
+    assert not target.exists() and asset.is_file()
+
+
+def test_storage_protection_uses_installation_paths(tmp_path, monkeypatch):
+    from FileOperations import tree_fingerprint
+    from GitHubClone import GitHubCloneError, validate_clone_root
+
+    install = tmp_path / "QwenCode"
+    monkeypatch.setattr("FileOperations.installation_dir", lambda: install)
+    (install / "models").mkdir(parents=True)
+    (install / "OllamaRuntime").mkdir()
+    public = tmp_path / "repo" / "models"
+    public.mkdir(parents=True)
+    (public / "mesh.json").write_text("{}")
+    files = FileOperations()
+    files.set_working_root(tmp_path)
+    assert validate_clone_root(public) == public
+    assert list(files.iter_files([tmp_path])) == [public / "mesh.json"]
+    for target in (install / "models", install / "OllamaRuntime"):
+        assert not files.is_authorized(target)
+        with pytest.raises(GitHubCloneError, match="protegida"):
+            validate_clone_root(target)
+        with pytest.raises(FileAccessError, match="protected"):
+            tree_fingerprint(target)
+    with pytest.raises(FileAccessError, match="protected"):
+        files._prepare_copy(install, tmp_path / "copy", "Copy", clean_checkout=True)
+    with pytest.raises(FileAccessError, match="protected"):
+        files._prepare_copy(public, install / "models" / "copy", "Copy", clean_checkout=True)

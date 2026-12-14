@@ -3271,11 +3271,14 @@ class ChatWindow(Navigation, QMainWindow):
                             r"(?:procede|contin[uú]a|reanuda|sigue|continue|resume|haz (?:el )?renombrado)"
                             r"(?: (?:la tarea|con el renombrado|y d[eé]jalos listos))?[\s.!]*", prompt):
             return False
+        from Documents import information_only
         for msg in reversed(self.conversation):
             if msg["role"] != "user":
                 continue
             original = msg["content"]
-            if re.match(r"(?i)^(?:ok|ahora|procede|contin[uú]a|reanuda|sigue|resume|continue|haz el renombrado)[\s.!]*$", original):
+            if information_only(original) or re.match(
+                    r"(?i)^(?:ok|ahora|procede|contin[uú]a|reanuda|sigue|resume|continue|haz el renombrado)[\s.!]*$",
+                    original):
                 continue
             try:
                 if request_route(original) != "clone" or not fork_spec(original):

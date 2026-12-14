@@ -4,8 +4,10 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Iterable
 
+from Workspace import installation_dir
+
 SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".mts",".cts",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml",".lock",".mjs",".cjs",".ndjson",".jsonl",".sh",".cpp",".h",".swift",".mdc",".svg",".tsv"}
-EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".cache", "coverage"}
+EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".cache", "coverage"}
 MAX_FILE_BYTES = 64_000_000
 SUPPORTED_NAMES = {"license", "licence", "notice", "authors", "readme", "changelog", "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
 SENSITIVE_PATTERNS = {
@@ -155,21 +157,37 @@ def tree_file_hash(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def runtime_storage_roots() -> tuple[Path, ...]:
+    root = installation_dir()
+    return tuple((root / name).resolve() for name in ("models", "OllamaRuntime"))
+
+
+def protected_tree(root: Path, protected_roots) -> bool:
+    return any(root.is_relative_to(path) or path.is_relative_to(root) for path in protected_roots)
+
+
+def ignore_checkout_metadata(_folder, names):
+    return {name for name in names if name.casefold() in {".git", "node_modules", ".venv"}}
+
+
 def tree_fingerprint(root: Path, include_repository=False, *, clean_checkout=False) -> dict[str, str]:
+    if protected_tree(root.resolve(), runtime_storage_roots()):
+        raise FileAccessError(f"Folder overlaps protected application storage: {root}")
     result = {}
     total = 0
     def fail(error):
         raise error
     for current, dirs, files in os.walk(root, followlinks=False, onerror=fail):
         if clean_checkout:
-            dirs[:] = [d for d in dirs if d.casefold() not in {".git", "node_modules", ".venv"}]
-            files = [f for f in files if f.casefold() != ".git"]
+            ignored = ignore_checkout_metadata(current, dirs + files)
+            dirs[:] = [name for name in dirs if name not in ignored]
+            files = [name for name in files if name not in ignored]
         for name in dirs + files:
             path = Path(current) / name
             if is_link(path):
                 raise FileAccessError(f"Folder contains symbolic links or junctions: {path}")
-            protected = {"LocalWorkspace", "models", "OllamaRuntime"} | (set() if include_repository else {".git", ".venv", "node_modules"})
-            if name.casefold() in {value.casefold() for value in protected}:
+            protected = {"localworkspace"} | (set() if include_repository else {".git", ".venv", "node_modules"})
+            if name.casefold() in protected:
                 raise FileAccessError(f"Folder contains a protected directory: {path}")
             relative = path.relative_to(root).as_posix()
             if path.is_dir():
@@ -263,7 +281,7 @@ class FileOperations:
     def __init__(self, protected_roots=()):
         self.working_root: Path | None = None
         self.authorized_roots: list[Path] = []
-        self.protected_roots = [Path(path).resolve() for path in protected_roots]
+        self.protected_roots = [*runtime_storage_roots(), *(Path(path).resolve() for path in protected_roots)]
         self.repository_enabled = False
         self.repository_storage = None
         self.repository_budget = 4000
@@ -351,7 +369,7 @@ class FileOperations:
                     index + 1 >= len(resolved.parts) or resolved.parts[index + 1].casefold() != "projects"):
                 raise FileAccessError(f"Almacenamiento privado de chats y versiones: {resolved}")
         if any(self._is_within(resolved, root) for root in self.protected_roots) or any(
-                part.casefold() in {".git", "ollamaruntime", "models", ".venv"} for part in resolved.parts):
+                part.casefold() in {".git", ".venv"} for part in resolved.parts):
             raise FileAccessError(f"Application or Git path is protected: {resolved}")
         if not any(self._is_within(resolved, root) for root in self.authorized_roots):
             if request_access and self.request_access(resolved):
@@ -414,8 +432,10 @@ class FileOperations:
                 if safe_root.suffix.lower() in SUPPORTED_EXTENSIONS or safe_root.name.casefold() in SUPPORTED_NAMES:
                     yield safe_root
                 continue
+            excluded = {name.casefold() for name in EXCLUDED_DIRS}
             for current, dirs, files in os.walk(safe_root, followlinks=False):
-                dirs[:] = [d for d in dirs if d.casefold() not in {name.casefold() for name in EXCLUDED_DIRS} and not is_link(Path(current) / d)]
+                dirs[:] = [name for name in dirs if name.casefold() not in excluded
+                           and self.is_authorized(Path(current) / name)]
                 for name in files:
                     path = Path(current) / name
                     if is_link(path):
@@ -438,7 +458,8 @@ class FileOperations:
             if not safe.is_dir():
                 continue
             for current, dirs, _ in os.walk(safe, followlinks=False):
-                dirs[:] = [name for name in dirs if name.casefold() not in excluded and not is_link(Path(current) / name)]
+                dirs[:] = [name for name in dirs if name.casefold() not in excluded
+                           and self.is_authorized(Path(current) / name)]
                 yield self.require_authorized(current)
 
     @staticmethod
@@ -1094,6 +1115,7 @@ class FileOperations:
                                exclusive_creations=tuple(exclusive_creations))
 
     def _prepare_copy(self, source, destination, label, *, clean_checkout=False):
+        source, destination = map(self.require_authorized, (source, destination))
         overwrite = self.full_access and source.is_file() and destination.is_file()
         if (destination.exists() and not overwrite) or self._is_within(destination, source):
             raise FileAccessError("Destination exists or is inside the source. Choose another path.")
@@ -1112,9 +1134,10 @@ class FileOperations:
                                    {source: sha256(data), destination: sha256(old) if overwrite else None},
                                    {destination: f"{preview}\n{len(data)} bytes · SHA256 {sha256(data)}"},
                                    label, task_scopes=tuple(self.task_scopes))
-        if not source.is_dir() or source == Path(source.anchor) or any(
-                self._is_within(p, source) for p in self.protected_roots):
-            raise FileAccessError("Missing or protected copy source.")
+        if (not source.is_dir() or source == Path(source.anchor)
+                or protected_tree(source, self.protected_roots)
+                or protected_tree(destination, self.protected_roots)):
+            raise FileAccessError("The copy would overlap protected application storage, or its source is missing.")
         include = self.full_access and not clean_checkout
         fingerprint = tree_fingerprint(source, include, clean_checkout=clean_checkout)
         operation = {"operation": "copy_directory", "path": str(source), "include_repository": include,
@@ -1291,6 +1314,9 @@ class FileOperations:
         operation = plan.directory_operation
         source = self.require_authorized(operation["path"])
         destination = self.require_authorized(operation["destination"]) if "destination" in operation else source
+        if operation["operation"] != "mkdir" and (
+                protected_tree(source, self.protected_roots) or protected_tree(destination, self.protected_roots)):
+            raise FileAccessError("The operation overlaps protected application storage.")
         self._ensure_parent(destination)
         if operation["operation"] == "mkdir":
             if source.exists():
@@ -1316,7 +1342,7 @@ class FileOperations:
             elif operation["operation"] == "copy_directory":
                 with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
                     candidate = Path(stage) / "tree"
-                    ignore = shutil.ignore_patterns(".git", "node_modules", ".venv") if operation.get("clean_checkout") else None
+                    ignore = ignore_checkout_metadata if operation.get("clean_checkout") else None
                     shutil.copytree(source, candidate, symlinks=True, ignore=ignore)
                     if tree_fingerprint(candidate, operation.get("include_repository", False)) != operation["fingerprint"]:
                         raise FileAccessError("Copy verification failed. Source changed during copy.")

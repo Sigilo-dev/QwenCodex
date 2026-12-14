@@ -299,3 +299,36 @@ def test_block_invalid_destination(tmp_path):
     (tmp_path / "file").touch()
     with pytest.raises(GitHubCloneError):
         GitHubClone.validate_clone_root(tmp_path / "file" / "new")
+
+def test_continue_reuses_checkout_after_a_question(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import ChatWindow as ui
+
+    repo = tmp_path / "three.js"
+    repo.mkdir()
+    target = tmp_path / "forks"
+    target.mkdir()
+    prompt = (
+        f"Clona este repositorio. Original clonado: {tmp_path}\n"
+        f"Guardaremos la copia modificada en {target}\n"
+        "Repositorio Original\nGitHub Link: https://github.com/mrdoob/three.js\n"
+        "Repositorio Modificado\nNombre Nuevo: bend-3d\n"
+    )
+    # Stub metadata parsing here to target the conversation-resume logic.
+    monkeypatch.setattr(ui, "fork_spec", lambda text: ("bend-3d", target / "bend-3d") if text == prompt else None)
+    monkeypatch.setattr(ui, "original_folder", lambda _: tmp_path)
+    monkeypatch.setattr(ui, "verified_checkout", lambda root, reference: root == repo)
+    calls = []
+    window = SimpleNamespace(
+        conversation=[{"role": "user", "content": prompt},
+                      {"role": "assistant", "content": "Stopped during copy."},
+                      {"role": "user", "content": "Que significa eso?"},
+                      {"role": "assistant", "content": "Fallo de copia."}],
+        orchestration=SimpleNamespace(isHidden=lambda: True),
+        files=SimpleNamespace(working_root=repo), composer=SimpleNamespace(clear=lambda: None),
+        _add_message=lambda *_: None, _begin_repository_jobs=lambda *args: calls.append(args),
+    )
+    assert ui.ChatWindow._resume_repository_job(window, "Continúa")
+    assert calls[0][2] == prompt and repo in calls[0][1].targets
+    window.conversation.append({"role": "user", "content": "Crea el archivo note.txt"})
+    assert not ui.ChatWindow._resume_repository_job(window, "Continúa")

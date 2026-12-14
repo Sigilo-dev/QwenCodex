@@ -3,7 +3,7 @@ from __future__ import annotations
 import configparser
 import os
 
-from FileOperations import is_link
+from FileOperations import is_link, runtime_storage_roots
 import re
 import shutil
 import subprocess
@@ -191,9 +191,12 @@ def validate_clone_root(root: Path) -> Path:
     for path in (root, *root.parents):
         if is_link(path) or (path.exists() and not path.is_dir()):
             raise GitHubCloneError(f"La ruta contiene un enlace o un archivo: {path}")
-        if path.name.casefold() in {".git", "ollamaruntime", "models", ".venv"}:
+        if path.name.casefold() in {".git", ".venv"}:
             raise GitHubCloneError(f"Carpeta protegida: {path}")
-    return root.resolve(strict=False)
+    resolved = root.resolve(strict=False)
+    if any(resolved.is_relative_to(path) for path in runtime_storage_roots()):
+        raise GitHubCloneError(f"Carpeta protegida: {resolved}")
+    return resolved
 
 
 def extract_destination_folder(prompt: str) -> Path | None:
@@ -471,6 +474,11 @@ class GitHubCloneWorker(QThread):
                 attempted.add(destination)
                 if destination.exists() or is_link(destination):
                     errors.append(f"{destination}: already exists and was not overwritten.")
+                    continue
+                try:
+                    validate_clone_root(destination)
+                except GitHubCloneError as exc:
+                    errors.append(f"{repository.name}: {exc}")
                     continue
                 staged = staging_root / repository.name
                 command = [
