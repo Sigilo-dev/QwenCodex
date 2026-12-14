@@ -21,7 +21,11 @@ def main() -> int:
     check = next((value.split("=", 1)[1] for value in sys.argv if value.startswith("--check-runtime=")), None)
     if check:
         from RepositoryIntelligence import runtime_capabilities
-        save_json(Path(check), {"qtwidgets": True, "model": MODEL, **runtime_capabilities()})
+        from WebResearch import packaged_check
+        web = packaged_check()
+        save_json(Path(check), {"qtwidgets": True, "model": MODEL, "web": web, **runtime_capabilities()})
+        if not all(web.values()):
+            return 1
         return 0
     repository_check = next((value.split("=", 1)[1] for value in sys.argv if value.startswith("--check-repository=")), None)
     if repository_check:

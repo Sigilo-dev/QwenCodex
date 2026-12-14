@@ -331,6 +331,13 @@ class MarkdownBrowser(QTextBrowser):
         path = self._decode_path(url)
         if path:
             self.window().open_path(path)
+        elif url.scheme() in {"http", "https"}:
+            from WebResearch import WebResearchError, public_url
+            try:
+                external = public_url(bytes(url.toEncoded()).decode("ascii"))
+            except WebResearchError:
+                return
+            QDesktopServices.openUrl(QUrl(external))
 
     def contextMenuEvent(self, event):
         path = self._decode_path(QUrl(self.anchorAt(event.pos())))
@@ -1236,6 +1243,7 @@ class ProjectTaskWorker(QThread):
         self.read_only = False
         self.after_clone = False
         self.text_only = False
+        self.web_request = None
         self.repository_job = None
         self.compact_documents = False
         self.deliveries = None
@@ -1246,6 +1254,10 @@ class ProjectTaskWorker(QThread):
 
     def run(self):
         try:
+            if self.web_request:
+                from WebResearch import research
+                self.completed.emit(research(self, self.web_request))
+                return
             if getattr(self, "link_audit", None):
                 from RepositoryFollowup import audit_links
                 answer = audit_links(self.files, self.link_audit, self.isInterruptionRequested, self.progress.emit)
@@ -3163,6 +3175,12 @@ class ChatWindow(Navigation, QMainWindow):
         self._advance_checkout = False
         self.cancelled = False
         self._plan_turn = False
+        from WebResearch import parse_request as parse_web_request
+        web_request = parse_web_request(prompt)
+        if web_request:
+            self.orchestration.hide()
+            self._start_text_request(prompt, web_request)
+            return
         if self._follow_repository(prompt):
             return
         if self._resume_repository_job(prompt):
@@ -3281,14 +3299,14 @@ class ChatWindow(Navigation, QMainWindow):
             return True
         return False
 
-    def _start_text_request(self, prompt):
+    def _start_text_request(self, prompt, web_request=None):
         # No project memory, path grants, indexing, clone planner or task ledger.
         self._remaining_batches = []
         self._omitted_delete = False
         self.last_prompt = prompt
         self._task_message = None
         self._stream_buffer = ""
-        prior = self._bounded_history_for_text()
+        prior = [] if web_request else self._bounded_history_for_text()
         self._add_message("user", prompt)
         self.current_message = self._add_message("assistant", "Qwen is responding…")
         self.composer.clear()
@@ -3297,6 +3315,7 @@ class ChatWindow(Navigation, QMainWindow):
                                         self.model, self.context_tokens)
         self.worker.task_store = (self.workspace,self.chat["id"])
         self.worker.text_only = True
+        self.worker.web_request = web_request
         self._launch_request()
 
     def _bounded_history_for_text(self):

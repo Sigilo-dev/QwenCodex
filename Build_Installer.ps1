@@ -12,7 +12,7 @@ $qwenOriginalPath = $env:PATH
 try {
     # Never resolve ICU/UCRT from Poppler, libheif or another developer toolchain.
     $env:PATH = "$PSScriptRoot\.venv\Scripts;$qwenBasePython;$qwenBasePython\DLLs;$env:SystemRoot\System32;$env:SystemRoot"
-    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --name QwenCodex --icon 'QwenCodex.ico' --add-data 'QwenCodex.ico:.' --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' --add-data 'Assets/Icons:Assets/Icons' --add-data 'Compiler/rename.cjs:Compiler' --add-data 'Compiler/node_modules/typescript/lib/typescript.js:Compiler/node_modules/typescript/lib' --add-data 'Compiler/node_modules/typescript/LICENSE.txt:Compiler/node_modules/typescript' --add-data 'Compiler/node_modules/typescript/ThirdPartyNoticeText.txt:Compiler/node_modules/typescript' Main.py
+    & $qwenPython -m PyInstaller --noconfirm --clean --onedir --windowed --collect-submodules ddgs --collect-data courlan --collect-data dateparser --collect-data trafilatura --name QwenCodex --icon 'QwenCodex.ico' --add-data 'QwenCodex.ico:.' --add-data 'Styles.qss:.' --add-data 'Instructions.md:.' --add-data 'Assets/Icons:Assets/Icons' --add-data 'Compiler/rename.cjs:Compiler' --add-data 'Compiler/node_modules/typescript/lib/typescript.js:Compiler/node_modules/typescript/lib' --add-data 'Compiler/node_modules/typescript/LICENSE.txt:Compiler/node_modules/typescript' --add-data 'Compiler/node_modules/typescript/ThirdPartyNoticeText.txt:Compiler/node_modules/typescript' Main.py
 if ($LASTEXITCODE -ne 0) { throw 'Could not package the application.' }
 } finally {
     $env:PATH = $qwenOriginalPath
@@ -39,16 +39,18 @@ Copy-Item -Path 'Licenses\*.txt' -Destination $qwenLicenseTarget -Force
 Copy-Item -LiteralPath (Join-Path $qwenBasePython 'LICENSE.txt') -Destination (Join-Path $qwenLicenseTarget 'Python.txt') -Force
 Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.md' -Destination 'dist\QwenCodex' -Force
 foreach ($qwenPackage in Get-ChildItem '.venv\Lib\site-packages' -Directory -Filter '*.dist-info') {
-    if ($qwenPackage.Name -match '^(pyside6|shiboken6|pyinstaller|tree_sitter)') {
+    if ($qwenPackage.Name -match '^(pyside6|shiboken6|pyinstaller|tree_sitter|ddgs-|trafilatura-|primp-|lxml-|click-|certifi-|charset_normalizer-|courlan-|htmldate-|urllib3-|dateparser-|python_dateutil-|pytz-|regex-|tzlocal-|tzdata-|colorama-|babel-)') {
         $qwenPackageLicenses = Join-Path $qwenPackage.FullName 'licenses'
         if (Test-Path -LiteralPath $qwenPackageLicenses) {
             Copy-Item -LiteralPath $qwenPackageLicenses -Destination (Join-Path $qwenLicenseTarget $qwenPackage.Name) -Recurse -Force
         }
-        $qwenGrammarLicense = Join-Path $qwenPackage.FullName 'LICENSE'
-        if (Test-Path -LiteralPath $qwenGrammarLicense) {
-            $qwenPackageTarget = Join-Path $qwenLicenseTarget $qwenPackage.Name
-            New-Item -ItemType Directory -Path $qwenPackageTarget -Force | Out-Null
-            Copy-Item -LiteralPath $qwenGrammarLicense -Destination $qwenPackageTarget -Force
+        foreach ($qwenLicenseName in @('LICENSE','LICENSE.txt')) {
+            $qwenTopLevelLicense = Join-Path $qwenPackage.FullName $qwenLicenseName
+            if (Test-Path -LiteralPath $qwenTopLevelLicense) {
+                $qwenPackageTarget = Join-Path $qwenLicenseTarget $qwenPackage.Name
+                New-Item -ItemType Directory -Path $qwenPackageTarget -Force | Out-Null
+                Copy-Item -LiteralPath $qwenTopLevelLicense -Destination $qwenPackageTarget -Force
+            }
         }
     }
 }

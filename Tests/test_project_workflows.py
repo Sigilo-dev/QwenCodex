@@ -472,3 +472,16 @@ def test_model_gets_normalized_request_but_chat_keeps_original(window, monkeypat
     assert prompt in [message["content"] for message in w.conversation]
     assert "modifica el valor" in seen[-1]["content"]
     assert "Do not commit or push" in seen[0]["content"]
+
+
+def test_explicit_web_command_bypasses_project_tools(window, monkeypatch):
+    import WebResearch
+
+    def research(worker, request):
+        assert request.text == "documentación de Python"
+        assert worker.files is None and worker.previous == []
+        return {"kind": "reply", "message": "Encontré la fuente pública.", "changes": []}
+
+    monkeypatch.setattr(WebResearch, "research", research)
+    run_prompt(window, "/web documentación de Python")
+    assert window[1].conversation[-1]["content"] == "Encontré la fuente pública."

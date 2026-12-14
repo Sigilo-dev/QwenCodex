@@ -582,12 +582,27 @@ class Navigation:
         if paths:
             self.composer.insertPlainText("\n" + "\n".join(chr(96) + p + chr(96) for p in paths))
 
+    def _compose_web_request(self, command):
+        if self._busy():
+            return
+        draft = self.composer.toPlainText()
+        if not draft.lstrip().startswith(command + " "):
+            self.composer.setPlainText(command + " " + draft.lstrip())
+        cursor = self.composer.textCursor()
+        cursor.setPosition(len(self.composer.toPlainText()))
+        self.composer.setTextCursor(cursor)
+        self.composer.setFocus()
+
     def attach_files(self):
         menu = QMenu(self)
         menu.setMinimumWidth(self.composer_column.width())
         menu.addSection("Add")
         menu.addAction(self.glyph("paperclip"), "Files…\tCtrl+U", self.pick_files)
         menu.addAction(self.glyph("folder"), "Working folder…", self.choose_folder)
+        menu.addAction(self.glyph("search"), "Buscar en la web…",
+                       lambda: self._compose_web_request("/web")).setEnabled(not self._busy())
+        menu.addAction(self.glyph("link"), "Leer página web…",
+                       lambda: self._compose_web_request("/leer")).setEnabled(not self._busy())
         menu.addAction(self.glyph("list-checks"), self.queue_button.text(), self._queue_analysis)
         orchestration = menu.addAction(self.glyph("list-checks"), "Orchestration")
         orchestration.setCheckable(True)
