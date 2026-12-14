@@ -96,3 +96,67 @@ class ChatQueue(QObject):
                     self.jobs.remove((chat, worker))
                     self.changed.emit()
                 return
+
+
+class PromptQueue:
+    """Persistent FIFO for normal chat turns. An interrupted turn is never replayed."""
+
+    def __init__(self, workspace):
+        self.path = workspace.root / "PromptQueue.json"
+        data = workspace.read_json(self.path, {})
+        self.items = data.get("items", [])
+        self.paused = bool(self.waiting()) or data.get("paused", False)
+        self.active = None
+        interrupted = [item for item in self.items if item["state"] == "running"]
+        for item in interrupted:
+            item.update(state="interrupted", detail="La aplicación se cerró durante este turno.")
+        if interrupted:
+            self.save()
+
+    def waiting(self):
+        return [item for item in self.items if item["state"] == "waiting"]
+
+    def save(self):
+        from Workspace import save_json
+
+        save_json(self.path, {"paused": self.paused, "items": self.items})
+
+    def add(self, prompts, *, chat_id=None, project=None, title=""):
+        from uuid import uuid4
+
+        jobs = [{"id": uuid4().hex, "prompt": prompt, "chat_id": chat_id,
+                 "separate": chat_id is None, "project": project, "title": title,
+                 "state": "waiting", "detail": ""} for prompt in prompts]
+        if not jobs:
+            return
+        self.items.extend(jobs)
+        try:
+            self.save()
+        except OSError:
+            del self.items[-len(jobs):]
+            raise
+
+    def begin(self, item, chat_id):
+        item.update(state="running", chat_id=chat_id)
+        self.active = item
+        self.save()
+
+    def finish(self, item, state, detail=""):
+        item.update(state=state, detail=detail)
+        if self.active is item:
+            self.active = None
+        # Keep the last 80 finished rows while retaining the entire pending queue.
+        finished = [entry for entry in self.items if entry["state"] not in {"waiting", "running"}]
+        if len(finished) > 80:
+            expired = {entry["id"] for entry in finished[:-80]}
+            self.items = [entry for entry in self.items if entry["id"] not in expired]
+        self.save()
+
+    def remove(self, job_id):
+        item = next((entry for entry in self.waiting() if entry["id"] == job_id), None)
+        if item:
+            self.finish(item, "cancelled", "Quitado antes de enviarse.")
+
+    def set_paused(self, paused):
+        self.paused = paused
+        self.save()

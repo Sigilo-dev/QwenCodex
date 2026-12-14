@@ -485,3 +485,103 @@ def test_explicit_web_command_bypasses_project_tools(window, monkeypatch):
     monkeypatch.setattr(WebResearch, "research", research)
     run_prompt(window, "/web documentación de Python")
     assert window[1].conversation[-1]["content"] == "Encontré la fuente pública."
+
+def wait_queue(app, condition, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert condition()
+
+
+def test_same_chat_queue_waits_and_keeps_history_and_draft(window, monkeypatch):
+    from threading import Event
+
+    app, w = window
+    calls = []
+    released = Event()
+    chat_id = w.chat["id"]
+
+    def chat(self, messages, *args, **kwargs):
+        calls.append([item["content"] for item in messages if item["role"] != "system"])
+        if len(calls) == 1:
+            assert released.wait(5)
+            return {"kind": "reply", "message": "Respuesta inicial", "changes": []}
+        return {"kind": "reply", "message": "Otra respuesta", "changes": []}
+
+    monkeypatch.setattr(ui.OllamaClient, "chat", chat)
+    try:
+        for prompt in ("Hola inicial", "Hola siguiente", "Hola tercero"):
+            w.composer.setPlainText(prompt)
+            w.send_prompt()
+        assert [item["prompt"] for item in w.prompt_queue.waiting()] == ["Hola siguiente", "Hola tercero"]
+        assert w.composer.isEnabled()
+        w.composer.setPlainText("Borrador sin enviar")
+    finally:
+        released.set()
+    wait_queue(app, lambda: all(item["state"] == "done" for item in w.prompt_queue.items))
+    assert len(calls) == 3 and "Respuesta inicial" in calls[1]
+    assert w.chat["id"] == chat_id
+    assert [item["content"] for item in w.conversation if item["role"] == "user"] == [
+        "Hola inicial", "Hola siguiente", "Hola tercero"]
+    assert w.composer.toPlainText() == "Borrador sin enviar"
+
+
+def test_independent_queue_creates_separate_chats_in_order(window, monkeypatch):
+    app, w = window
+    initial_chat = w.chat["id"]
+    calls = []
+
+    def chat(self, messages, *args, **kwargs):
+        calls.append((w.chat["id"], [item["content"] for item in messages if item["role"] == "user"]))
+        return {"message": "Resultado independiente"}
+
+    monkeypatch.setattr(ui.OllamaClient, "chat", chat)
+    w.composer.setPlainText("Borrador original")
+    w.show_prompt_queue()
+    page = w.prompt_queue_page
+    page.editor.setPlainText("Redacta un prompt para un jardín\n===\nRedacta un prompt para una cocina")
+    page.add.click()
+    assert len(w.prompt_queue.waiting()) == 2
+    wait_queue(app, lambda: all(item["state"] == "done" for item in w.prompt_queue.items))
+    first, second = calls
+    assert first[0] != second[0] and initial_chat not in {first[0], second[0]}
+    assert first[1] == ["Redacta un prompt para un jardín"]
+    assert second[1] == ["Redacta un prompt para una cocina"]
+    assert w.workspace.load_chat(initial_chat)["draft"] == "Borrador original"
+    assert w.workspace.load_chat(first[0])["messages"][-1]["content"] == "Resultado independiente"
+
+
+def test_prompt_queue_waits_for_approval_and_file_write(window, monkeypatch):
+    app, w = window
+    w._set_access_mode("ask")
+    target = w.files.working_root / "queued.txt"
+    verified = []
+
+    def chat(self, messages, *args, **kwargs):
+        verified.append(target.read_text(encoding="utf-8"))
+        return {"message": "Confirmado"}
+
+    monkeypatch.setattr(ui.OllamaClient, "chat", chat)
+    w.composer.setPlainText('Crea el archivo queued.txt con el texto literal: "hello"')
+    w._enqueue_composer()
+    w.composer.setPlainText("Redacta un prompt que mencione el archivo guardado.")
+    w._enqueue_composer()
+    wait_queue(app, lambda: bool(w._pending_change))
+    assert not target.exists() and not verified and len(w.prompt_queue.waiting()) == 1
+    w._resolve_change_preview(True)
+    wait_queue(app, lambda: all(item["state"] == "done" for item in w.prompt_queue.items))
+    assert len(verified) == 1 and "hello" in verified[0]
+
+
+def test_prompt_queue_persists_pending_and_does_not_replay_running(tmp_path):
+    from ChatQueue import PromptQueue
+
+    workspace = Workspace(tmp_path / "LocalWorkspace")
+    queue = PromptQueue(workspace)
+    queue.add(["First", "Second"], chat_id="a" * 32)
+    queue.begin(queue.waiting()[0], "a" * 32)
+    reopened = PromptQueue(workspace)
+    assert reopened.active is None and reopened.paused
+    assert [item["state"] for item in reopened.items] == ["interrupted", "waiting"]
+    assert reopened.waiting()[0]["prompt"] == "Second"

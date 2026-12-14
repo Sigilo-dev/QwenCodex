@@ -192,6 +192,104 @@ class ToolPage(QFrame):
             action()
 
 
+class PromptQueuePage(ToolPage):
+    STATES = {"waiting": "Pendiente", "running": "En curso", "done": "Turno finalizado",
+              "failed": "Requiere revisión", "cancelled": "Cancelado", "interrupted": "Interrumpido"}
+
+    def __init__(self, owner):
+        super().__init__(owner, "Cola de trabajos", "list-checks",
+                         "Cada prompt de esta página se ejecuta en un chat nuevo. "
+                         "La cola espera las aprobaciones del trabajo activo.")
+        self.editor = QPlainTextEdit()
+        self.editor.setPlaceholderText("Escribe un prompt. Para añadir varios a la vez, sepáralos con una línea que solo diga ===")
+        self.editor.setMinimumHeight(125)
+        self.folder = QLabel()
+        self.folder.setTextFormat(Qt.TextFormat.PlainText)
+        self.folder.setWordWrap(True)
+        self.body.addWidget(self.folder)
+        self.body.addWidget(self.editor)
+        actions = QHBoxLayout()
+        self.pause = QPushButton()
+        self.pause.clicked.connect(lambda: owner._pause_prompt_queue(not owner.prompt_queue.paused))
+        actions.addWidget(self.pause)
+        actions.addStretch()
+        self.add = QPushButton("Añadir a la cola")
+        self.add.setObjectName("primaryAction")
+        self.add.clicked.connect(self.enqueue)
+        actions.addWidget(self.add)
+        self.body.addLayout(actions)
+        self.status = QLabel()
+        self.body.addWidget(self.status)
+        self.list = QListWidget()
+        self.list.setMinimumHeight(155)
+        self.list.currentItemChanged.connect(lambda *_: self.selection_changed())
+        self.body.addWidget(self.list, 1)
+        actions = QHBoxLayout()
+        self.remove = QPushButton("Quitar pendiente")
+        self.remove.clicked.connect(self.remove_selected)
+        self.open = QPushButton("Abrir chat")
+        self.open.clicked.connect(self.open_selected)
+        actions.addWidget(self.remove)
+        actions.addStretch()
+        actions.addWidget(self.open)
+        self.body.addLayout(actions)
+        self.selection_changed()
+
+    def enqueue(self):
+        import re
+
+        prompts = [part.strip() for part in re.split(r"(?m)^\s*===\s*$", self.editor.toPlainText())
+                   if part.strip()]
+        if prompts and self.owner._enqueue_prompts(prompts, separate=True):
+            self.editor.clear()
+
+    def activate(self):
+        self.project = self.owner.files.working_root
+        self.folder.setText(f"Carpeta inicial · {self.project}")
+        self.refresh()
+
+    def refresh(self):
+        selected = self.selected_id()
+        self.list.clear()
+        queue = self.owner.prompt_queue
+        self.pause.setText("Reanudar cola" if queue.paused else "Pausar cola")
+        remaining = len(queue.waiting())
+        self.status.setText(f"Pendientes · {remaining}" + (" · En pausa" if queue.paused else ""))
+        for row, item in enumerate(queue.items):
+            scope = "Chat nuevo" if item["separate"] else item["title"] or "Mismo chat"
+            preview = " ".join(item["prompt"].split())
+            label = f"{self.STATES[item['state']]} · {scope} · {preview[:95]}"
+            entry = QListWidgetItem(label)
+            entry.setData(Qt.ItemDataRole.UserRole, item["id"])
+            if item["detail"]:
+                entry.setToolTip(item["detail"])
+            self.list.addItem(entry)
+            if item["id"] == selected or (not selected and item is queue.active):
+                self.list.setCurrentRow(row)
+        self.selection_changed()
+
+    def selected_id(self):
+        item = self.list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def selected(self):
+        key = self.selected_id()
+        return next((item for item in self.owner.prompt_queue.items if item["id"] == key), None)
+
+    def selection_changed(self):
+        item = self.selected()
+        self.remove.setEnabled(bool(item and item["state"] == "waiting"))
+        self.open.setEnabled(bool(item and item.get("chat_id")))
+
+    def remove_selected(self):
+        if item := self.selected():
+            self.owner._remove_queued_prompt(item["id"])
+
+    def open_selected(self):
+        if (item := self.selected()) and item.get("chat_id"):
+            self.owner._load_chat(item["chat_id"])
+
+
 class PluginsPage(ToolPage):
     def __init__(self, owner):
         super().__init__(owner, "Plugins", "blocks", "Local skills · Insert saved instructions into a draft before sending.")

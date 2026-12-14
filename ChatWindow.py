@@ -35,7 +35,8 @@ from PySide6.QtWidgets import (
 )
 
 from ChangeHistory import ChangeHistory
-from ChatQueue import ChatQueue
+from ChatQueue import ChatQueue, PromptQueue
+from LocalControls import PromptQueuePage
 from PromptInput import process_input, request_route
 from FileOperations import (diff_counts, FileAccessError, FileOperations, PreparedChanges, deletion_requested,
                             is_link, parse_file_creation_intent, parse_prompt_paths)
@@ -1799,6 +1800,10 @@ class ChatWindow(Navigation, QMainWindow):
         self.client = OllamaClient()
         self.model = MODEL
         self._inference_profiles: dict[str, tuple[bool, bool]] = {}
+        self.prompt_queue = PromptQueue(self.workspace)
+        self.prompt_queue_page = None
+        self._dispatching_queue = False
+        self._queued_failure = ""
         self.background = ChatQueue(self.workspace, ProjectTaskWorker, self)
         self.background.changed.connect(self._queue_changed)
         self.background.problem.connect(lambda error: QMessageBox.warning(self, "Queue", error))
@@ -1839,6 +1844,10 @@ class ChatWindow(Navigation, QMainWindow):
         self._recent_traces = {}
         self._stream_buffer = ""
         self._build_ui()
+        self._prompt_queue_timer = QTimer(self)
+        self._prompt_queue_timer.setInterval(200)
+        self._prompt_queue_timer.timeout.connect(self._advance_prompt_queue)
+        self._sync_prompt_queue()
         self.access_requested.connect(self._resolve_file_access, Qt.ConnectionType.QueuedConnection)
         self.files.authorization_handler = self._request_file_access
         self._refresh_navigation()
@@ -2088,6 +2097,8 @@ class ChatWindow(Navigation, QMainWindow):
         self.orchestration.clicked.connect(self.orchestration.hide)
         self.orchestration.hide()
         toolbar.addWidget(self.orchestration)
+        self.enqueue_button = self._icon_button("list-checks", "Encolar en este chat", self._enqueue_composer)
+        toolbar.addWidget(self.enqueue_button)
         self._build_access_menu()
         saved_mode = self.workspace.state.get("settings", {}).get("access_mode", "ask")
         self._set_access_mode(saved_mode if saved_mode in {"ask", "auto", "full"} else "ask")
@@ -2891,6 +2902,8 @@ class ChatWindow(Navigation, QMainWindow):
             self._resolve_change_preview(False)
             return
         if self._busy():
+            if self.prompt_queue.active or self.prompt_queue.waiting():
+                self._pause_prompt_queue(True)
             self.cancelled = True
             self.client.cancel()
             if self.worker:
@@ -3160,16 +3173,150 @@ class ChatWindow(Navigation, QMainWindow):
         finally:
             request["done"].set()
 
-    def send_prompt(self):
-        if self._busy():
-            return
-        if ((self.worker and self.worker.isRunning())
-                or (self.clone_worker and self.clone_worker.isRunning())
-                or (self.clone_plan_worker and self.clone_plan_worker.isRunning())):
-            return
+    def show_prompt_queue(self):
+        if self.prompt_queue_page is None:
+            self.prompt_queue_page = PromptQueuePage(self)
+        self.show_page(self.prompt_queue_page)
+
+    def _sync_prompt_queue(self):
+        waiting = self.prompt_queue.waiting()
+        count = len(waiting) + bool(self.prompt_queue.active)
+        self.prompt_queue_button.setText(f"Q · {count}" if count else "Q")
+        own = sum(item["chat_id"] == self.chat["id"] for item in waiting)
+        tooltip = f"Encolar en este chat · {own} pendientes" if own else "Encolar en este chat"
+        self.enqueue_button.setText(str(own) if own else "")
+        self.enqueue_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+                                                if own else Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.enqueue_button.setToolTip(tooltip)
+        self.enqueue_button.setAccessibleName(tooltip)
+        if self.prompt_queue_page:
+            self.prompt_queue_page.refresh()
+        if self.prompt_queue.active or (waiting and not self.prompt_queue.paused):
+            self._prompt_queue_timer.start()
+        else:
+            self._prompt_queue_timer.stop()
+
+    def _enqueue_prompts(self, prompts, *, separate=False):
+        if any(len(prompt) > int(self.context_tokens * 1.5) for prompt in prompts):
+            self.statusBar().showMessage("Un prompt supera el contexto activo. Acórtalo antes de añadirlo.", 6000)
+            return False
+        try:
+            if separate:
+                project = str(self.prompt_queue_page.project)
+                self.prompt_queue.add(prompts, project=project)
+            else:
+                # Save an unsent chat before storing a reference to its ID.
+                self._save_chat()
+                self.prompt_queue.add(prompts, chat_id=self.chat["id"], title=self.chat.get("title", ""))
+        except (OSError, ValueError) as exc:
+            self.statusBar().showMessage(f"No pude guardar la cola. {exc}", 6000)
+            return False
+        self._sync_prompt_queue()
+        return True
+
+    def _enqueue_composer(self):
         prompt = self.composer.toPlainText().strip()
         if not prompt:
+            self.composer.setFocus()
+            self.statusBar().showMessage("Escribe un mensaje para encolarlo en este chat.", 4000)
             return
+        if self._enqueue_prompts([prompt]):
+            self.composer.clear()
+            self._save_chat()
+            self.statusBar().showMessage("Mensaje encolado en este chat.", 4000)
+
+    def _pause_prompt_queue(self, paused):
+        try:
+            self.prompt_queue.set_paused(paused)
+        except OSError as exc:
+            self.statusBar().showMessage(f"No pude guardar el estado de la cola. {exc}", 6000)
+        self._sync_prompt_queue()
+
+    def _remove_queued_prompt(self, key):
+        try:
+            self.prompt_queue.remove(key)
+        except OSError as exc:
+            self.statusBar().showMessage(f"No pude quitar el pendiente. {exc}", 6000)
+        self._sync_prompt_queue()
+
+    def _foreground_available(self):
+        return not (self._busy() or self._pending_change or self.background.worker
+                    or self._checkout_run or self.repo_page and self.repo_page.running())
+
+    def _advance_prompt_queue(self):
+        if self._dispatching_queue or not self._foreground_available():
+            return
+        self._dispatching_queue = True
+        queue = self.prompt_queue
+        item = queue.active
+        try:
+            if item:
+                self._save_chat()
+                if self.cancelled:
+                    queue.finish(item, "cancelled", "Detenido por el usuario.")
+                elif self._queued_failure:
+                    queue.finish(item, "failed", self._queued_failure)
+                else:
+                    queue.finish(item, "done")
+            if queue.paused or not queue.waiting():
+                return
+            item = queue.waiting()[0]
+            self._queued_failure = ""
+            if item["separate"]:
+                project = Path(item["project"])
+                if not project.is_dir():
+                    queue.finish(item, "failed", f"La carpeta inicial ya no existe. {project}")
+                    return
+                chat = self.workspace.new_chat(str(project))
+                self.workspace.save_chat(chat, activate=False)
+                chat_id = chat["id"]
+            else:
+                chat_id = item["chat_id"]
+                chat = self.chat if chat_id == self.chat["id"] else self.workspace.load_chat(chat_id)
+                if not chat or chat.get("archived"):
+                    queue.finish(item, "failed", "El chat se eliminó o está archivado.")
+                    return
+                project = Path(chat["project"]) if chat.get("project") else self.workspace.projects_dir
+                if not project.is_dir():
+                    queue.finish(item, "failed", f"La carpeta del chat ya no existe. {project}")
+                    return
+            queue.begin(item, chat_id)
+            if chat_id != self.chat["id"]:
+                self._load_chat(chat_id)
+            if chat_id != self.chat["id"]:
+                queue.finish(item, "failed", "No pude abrir el chat de destino.")
+                return
+            self.show_chat()
+            draft = self.composer.toPlainText()
+            try:
+                self._dispatch_prompt(item["prompt"])
+            finally:
+                # The normal route clears the composer when a turn starts.
+                if self.composer.toPlainText() != draft:
+                    self.composer.setPlainText(draft)
+        except (OSError, ValueError, FileAccessError) as exc:
+            queue.paused = True
+            if item:
+                try:
+                    queue.finish(item, "failed", str(exc))
+                except OSError:
+                    pass
+            self.statusBar().showMessage(f"La cola se pausó. {exc}", 6000)
+        finally:
+            self._dispatching_queue = False
+            self._sync_prompt_queue()
+
+    def send_prompt(self):
+        prompt = self.composer.toPlainText().strip()
+        if not prompt or self._dispatching_queue:
+            return
+        if (not self._foreground_available() or self.prompt_queue.active
+                or self.prompt_queue.waiting() and not self.prompt_queue.paused):
+            self._enqueue_composer()
+            return
+        self._dispatch_prompt(prompt)
+
+    def _dispatch_prompt(self, prompt):
         self._release_task_access()
         self._checkout_run = None
         self._advance_checkout = False
@@ -3695,7 +3842,8 @@ class ChatWindow(Navigation, QMainWindow):
             if timed:
                 self._save_chat()
                 self.conversation = list(self.chat["messages"])
-        self.composer.setEnabled(not active)
+        self.composer.setPlaceholderText(
+            "Escribe un mensaje y pulsa Enter para encolarlo" if active else "Work with Qwen Codex")
         self.send_button.setEnabled(not self.change_worker or not self.change_worker.isRunning())
         self.send_button.setIcon(line_icon("square" if active else "arrow-up", "#171717"))
         self.send_button.setToolTip("Stop" if active else "Send (Enter) · New line (Ctrl+Enter)")
@@ -3722,6 +3870,8 @@ class ChatWindow(Navigation, QMainWindow):
             self._scroll_to_bottom()
 
     def _clone_finished(self, successes: list[str], errors: list[str]):
+        if errors and self.prompt_queue.active:
+            self._queued_failure = "\n".join(errors)
         plan = self._checkout_plan
         if plan is None:
             return
@@ -4128,6 +4278,7 @@ class ChatWindow(Navigation, QMainWindow):
                     self._advance_checkout = True
 
     def _show_change_preview(self, plan, ledger):
+        self.show_chat()
         panel = DiffPreviewPanel(plan, self.current_message)
         self.current_message.preview = panel
         self.current_message.layout().addWidget(panel)
@@ -4149,6 +4300,9 @@ class ChatWindow(Navigation, QMainWindow):
         if approved:
             self._apply_proposal(plan, ledger)
         else:
+            if self.prompt_queue.active:
+                self._queued_failure = "Se rechazó la propuesta de cambios."
+                self._pause_prompt_queue(True)
             if ledger:
                 ledger.pause("The user canceled the current block preview.")
             self._ledger_running = False
@@ -4308,6 +4462,8 @@ class ChatWindow(Navigation, QMainWindow):
             self._remember("Verification pending.")
 
     def _changes_failed(self, error):
+        if self.prompt_queue.active:
+            self._queued_failure = error
         if self.current_message and self.current_message.preview:
             self.current_message.preview.finish("Changes not completed")
         if self._ledger_running and self.active_task:
@@ -4353,6 +4509,8 @@ class ChatWindow(Navigation, QMainWindow):
         self.conversation = list(self.chat.get("messages", []))
 
     def _failed(self, message: str):
+        if self.prompt_queue.active:
+            self._queued_failure = message
         run = self._checkout_run
         if run and getattr(run.get("plan"),"related",None) and not self.cancelled:
             project = run["steps"][run["index"]-1][1]
@@ -4566,6 +4724,17 @@ class ChatWindow(Navigation, QMainWindow):
         self.monitor.timer.stop()
         if self.monitor.smi.state().value:
             self.monitor.smi.waitForFinished(2500)
+        self._prompt_queue_timer.stop()
+        if item := self.prompt_queue.active:
+            try:
+                self._save_chat()
+                state = "cancelled" if self.cancelled else "failed" if self._queued_failure else "done"
+                self.prompt_queue.finish(item, state, self._queued_failure)
+            except OSError as exc:
+                QMessageBox.warning(self, "Cola de trabajos", str(exc))
+                event.ignore()
+                self._sync_prompt_queue()
+                return
         self._save_chat()
         event.accept()
 

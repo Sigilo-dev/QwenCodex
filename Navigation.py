@@ -208,7 +208,9 @@ class Navigation:
         self.plugins_button = self._sidebar_action("blocks", "Plugins", "Local skills", self.plugins)
         self.repo_button.setCheckable(True)
         self.plugins_button.setCheckable(True)
-        for button in (self.new_chat_button, self.repo_button, self.plugins_button):
+        self.prompt_queue_button = self._sidebar_action("list-checks", "Q", "Cola de trabajos", self.show_prompt_queue)
+        self.prompt_queue_button.setCheckable(True)
+        for button in (self.new_chat_button, self.repo_button, self.plugins_button, self.prompt_queue_button):
             button.setIconSize(QSize(20,20))
             nav.addWidget(button)
         for name, glyph, label, fn in (
@@ -549,6 +551,7 @@ class Navigation:
         current = self.pages.currentWidget()
         self.repo_button.setChecked(current is self.repo_page)
         self.plugins_button.setChecked(current is self.plugins_page)
+        self.prompt_queue_button.setChecked(current is self.prompt_queue_page)
         self.chats_list.setProperty("toolActive", bool(self.pages.currentIndex()))
         self.chats_list.viewport().update()
         self._update_navigation_actions()
