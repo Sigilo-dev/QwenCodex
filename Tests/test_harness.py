@@ -179,3 +179,48 @@ def test_repeated_read_can_finish_with_a_scoped_patch(tmp_path):
     assert not errors and len(calls) == 3 and calls[-1] == ["reply", "proposal"]
     assert results[0]["_plan"].after[target] == b"value = 2"
     assert target.read_text() == "value = 1"
+
+
+def test_edit_resumes_after_inspection_only_reply(tmp_path):
+    files = FileOperations()
+    files.set_working_root(tmp_path)
+    target = tmp_path / "app.py"
+    target.write_text("value = 1")
+    calls = []
+
+    class Client:
+        def chat(self, messages, *args, **kwargs):
+            calls.append(messages[-1]["content"])
+            if len(calls) == 1:
+                return dict(kind="inspect", message="", changes=[],
+                            requests=[dict(action="stat", path=str(target))])
+            if len(calls) == 2:
+                return dict(kind="reply", message="Comprobé el archivo. No hice cambios.", changes=[])
+            return dict(kind="proposal", message="Actualicé el valor",
+                        changes=[dict(operation="patch", path=str(target),
+                                      edits=[dict(old_text="value = 1", new_text="value = 2",
+                                                  expected_count=1)])])
+
+    worker = ui.ProjectTaskWorker(Client(), files, "Modifica el valor del proyecto", [], [], "local", 8192)
+    results, errors = [], []
+    worker.completed.connect(results.append)
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert not errors
+    assert len(calls) == 3
+    assert "requested file edits" in calls[-1]
+    assert results[0]["_plan"].after[target] == b"value = 2"
+    assert target.read_bytes() == b"value = 1"
+
+
+def test_supervisor_does_not_require_writes_for_audit():
+    from Harness import TaskSupervisor
+
+    supervisor = TaskSupervisor()
+    assert not supervisor.observe("old useful evidence")
+    assert not supervisor.observe("new evidence")
+    assert supervisor.observe("old useful evidence")
+    assert supervisor.context(100).count("old useful evidence") == 1
+    assert "new evidence" in supervisor.context(100)
+    assert supervisor.missing_outcome(dict(kind="reply", changes=[], message="Found two links.")) is None
+    assert supervisor.missing_outcome(dict(kind="reply", changes=[], message="  "))

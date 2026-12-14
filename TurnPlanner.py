@@ -1,5 +1,7 @@
 """Bounded, chat-local working memory and sequential planning for complex turns."""
+import json
 import re
+from pathlib import Path
 from WorkQueue import Unit, WorkQueue, digest
 from RepositoryFlow import database
 
@@ -34,6 +36,41 @@ def recall(history, prompt, limit):
     return [m for i in sorted(selected) for m in selected[i]]
 
 
+def execution_memory(history, versions, scopes, limit=1500):
+    """Reconstruct bounded chat memory from linked Versions, independently of compaction."""
+    roots = tuple(Path(root) for root in scopes)
+    seen = set()
+    records = []
+    remaining = limit
+    for message in reversed(history):
+        if message.get("role") != "assistant":
+            continue
+        ids = (*message.get("version_ids", []), *message.get("report_ids", []),
+               message.get("version_id"), message.get("report_id"))
+        for version_id in reversed(ids):
+            entry = versions.get(version_id)
+            if not entry or version_id in seen or entry.get("state") != "applied":
+                continue
+            seen.add(version_id)
+            files = []
+            for item in entry.get("after", []):
+                path = Path(item["path"])
+                if item.get("sha256") and any(path.is_relative_to(root) for root in roots):
+                    files.append(str(path))
+            if not files:
+                continue
+            # Serialize text as data. A label or filename can contain arbitrary text.
+            label = str(entry.get("label", ""))[:100]
+            for path in files[:4]:
+                row = json.dumps({"path": path, "previous_operation": label}, ensure_ascii=False)
+                if len(row) + 1 <= remaining:
+                    records.append(row)
+                    remaining -= len(row) + 1
+            if len(records) >= 8 or remaining < 100:
+                return "\n".join(records)
+    return "\n".join(records)
+
+
 def planning_notes(worker):
     """No filesystem or tool access for analysis roles. The executor owns all changes."""
     prompt = worker.prompt
@@ -65,7 +102,9 @@ def planning_notes(worker):
         return "\n".join(dict.fromkeys(parts.values()))
     tasks.append(Unit("Organizando comprobaciones","1",combine,tuple(t.key for t in tasks)))
     try:
-        with WorkQueue(database(worker.task_store),digest(["requirements-v1",worker.model,prompt]),
+        _, chat_id = worker.task_store
+        scope = digest(["requirements-v2", chat_id, worker.model, prompt])
+        with WorkQueue(database(worker.task_store), scope,
                        worker.isInterruptionRequested,worker.progress.emit) as queue:
             return queue.run(tasks)[tasks[-1].key]
     except (OllamaError,ValueError):

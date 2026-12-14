@@ -82,3 +82,25 @@ def test_recall_and_queue(tmp_path):
     plan = planning_notes(worker)
     assert len(calls)==2 and plan==planning_notes(worker) and len(calls)==2
     assert all(len(msgs)==2 for msgs in calls)
+
+
+def test_execution_memory_only_uses_this_chat_and_active_scope(tmp_path):
+    from TurnPlanner import execution_memory
+
+    root = tmp_path / "active"
+    def entry(path, state="applied"):
+        return dict(state=state, label="Edit files", after=[dict(path=str(path), sha256="hash")])
+    versions = {
+        "kept": entry(root / "main.ts"),
+        "undone": entry(root / "undone.ts", "undone"),
+        "outside": entry(tmp_path / "other" / "outside.ts"),
+        "other-chat": entry(root / "unrelated.ts"),
+    }
+    history = [
+        dict(role="assistant", content="I edited imaginary.ts", report_ids=["kept", "undone"]),
+        dict(role="assistant", content="Another operation", version_id="outside"),
+    ]
+    result = execution_memory(history, versions, [root])
+    assert "main.ts" in result
+    for name in ("undone.ts", "outside.ts", "imaginary.ts", "unrelated.ts"):
+        assert name not in result
