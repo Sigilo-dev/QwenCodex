@@ -61,6 +61,10 @@ def _draft_option_rejected(detail: str) -> bool:
                                               "invalid option", "unrecognized", "not available")))
 
 
+# A single local generation at a time across foreground and background clients.
+_inference = threading.Lock()
+
+
 class OllamaClient:
     def __init__(self, base_url: str = OLLAMA_URL):
         self.base_url = base_url.rstrip("/")
@@ -133,6 +137,17 @@ class OllamaClient:
         *, document=False, direct=False,
     ) -> dict:
         self.cancelled.clear()
+        while not _inference.acquire(timeout=0.1):
+            if self.cancelled.is_set():
+                raise OllamaError("Solicitud detenida en cola.")
+        try:
+            if self.cancelled.is_set():
+                raise OllamaError("Solicitud detenida en cola.")
+            return self._generate(messages, model, num_ctx, on_text, schema, on_progress, document, direct)
+        finally:
+            _inference.release()
+
+    def _generate(self, messages, model, num_ctx, on_text, schema, on_progress, document, direct):
         body = {
             "model": model,
             "messages": messages,

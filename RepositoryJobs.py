@@ -119,7 +119,7 @@ class Fork:
             if phase in stages and phase != "Referencias y documentación":
                 return self.reply(f"✓ {phase} ya registrado en Versions.")
             if phase == "Funciones y paquetes":
-                plan = prepare_rename(files, dst, self.brand, progress, cancelled, True)
+                plan = prepare_rename(files, dst, self.brand, progress, cancelled, True, getattr(worker, "task_store", None))
                 if isinstance(plan, str):
                     return self.reply(plan)
                 if plan is None:
@@ -181,6 +181,7 @@ class Fork:
     def verify(self, copy, records):
         expected = dict(copy["fingerprint"])
         renamed = 0
+        mapping = None
         for record in reversed(records):
             op = record.get("directory") or {}
             if op.get("operation") == "move_directory":
@@ -189,13 +190,29 @@ class Fork:
                             for k, v in expected.items()}
             for item in record.get("after", []):
                 expected[Path(item["path"]).relative_to(self.target).as_posix()] = item["sha256"]
-            renamed += record["validation"].get("renamed", 0)
+            if record["validation"].get("symbols"):
+                mapping = record
+            if not record["validation"].get("upgrade_of"):
+                renamed += record["validation"].get("renamed", 0)
         if any(e["validation"].get("skipped") for e in records):
             raise FileAccessError("Quedan conflictos de símbolos en la copia. Revisa Versions antes de continuar.")
         if tree_fingerprint(self.target) != expected:
             raise FileAccessError("La copia difiere de los cambios registrados. Revisa Versions antes de continuar.")
         if tree_fingerprint(self.source, clean_checkout=True) != copy["fingerprint"]:
             raise FileAccessError("El original cambió durante el trabajo. No pude verificar la equivalencia.")
-        return self.reply(f"**{self.brand}** · Copia verificada en \x60{self.target}\x60.\n\n"
-                          f"{renamed} funciones renombradas. Comprobé el contenido de los archivos y que el original "
-                          "sigue intacto. Las pruebas funcionales del proyecto quedan pendientes.")
+        message = f"**{self.brand}** · Copia verificada en \x60{self.target}\x60.\n\n"
+        message += f"{renamed} funciones renombradas. El original sigue intacto."
+        if mapping:
+            report = mapping["validation"]
+            message += (f"\n\n{report['batches']} grupos en serie · {report['scanned']} archivos JS/TS · "
+                        f"{report['replacements']} ubicaciones editadas. "
+                        f"Conservé {len(report['preserved_methods'])} métodos para mantener sus contratos.")
+            if "edges" in report:
+                message += f" {report['mode']} · {report['edges']} relaciones de llamada resueltas."
+            examples = sorted((r for r in report["symbols"] if r["status"] == "renamed"),
+                              key=lambda r: -len(r["uses"]))[:3]
+            for row in examples:
+                message += f"\n- \x60{row['old']}\x60 → \x60{row['next']}\x60 · {row['path']}"
+        message += "\n\n" + ((mapping or {}).get("validation", {}).get("functional_check")
+                             or "Pruebas funcionales del proyecto pendientes.")
+        return dict(self.reply(message), _report_id=mapping["id"] if mapping else None)

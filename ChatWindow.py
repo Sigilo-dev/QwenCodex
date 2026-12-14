@@ -14,6 +14,7 @@ from Overlays import (FloatingDialog, CreateProject, MessageBox as QMessageBox,
                       FileDialog as QFileDialog, InputDialog as QInputDialog)
 from Navigation import Navigation
 from Voice import Dictation, LANGUAGES
+from RenameReport import add_report_button, overview
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
@@ -1341,7 +1342,7 @@ class ProjectTaskWorker(QThread):
                     if root and root.is_dir():
                         package = bool(re.search(r"(?i)fork|proyecto|paquete|project|package|repositorio|nombre del", self.prompt))
                         plan = prepare_rename(self.files, root, brand, self.progress.emit,
-                                              self.isInterruptionRequested, package)
+                                              self.isInterruptionRequested, package, self.task_store)
                         if isinstance(plan, str):
                             self.completed.emit(dict(kind="reply", message=plan, changes=[], _creation_verified=True))
                             return
@@ -1436,11 +1437,18 @@ class ProjectTaskWorker(QThread):
                          if self.files.prompt_names_file(self.prompt, p)]
                 if 0 < len(named) <= 6:
                     context_paths = named
+            notes = ""
+            if not (self.read_only or question or creation or self.ledger or literal_creation):
+                from RepositoryFlow import brief
+                notes = brief(self, deletion_roots, max_chars)
+                max_chars -= len(notes)
             local_context = "" if literal_creation else self.files.build_context(
                 self.prompt, context_paths, max_chars, self.progress.emit, snapshots
             )
             if self.isInterruptionRequested():
                 raise FileAccessError("Request stopped by the user.")
+            if notes:
+                local_context = "Read-only suggestions, verify against files:\n" + notes + "\n" + local_context
             context_truncated = "[CONTEXT TRUNCATED:" in local_context
             messages = [{"role": "system", "content": instructions}]
             messages.extend(previous)
@@ -2508,6 +2516,8 @@ class ChatWindow(Navigation, QMainWindow):
                     item["timestamp"] = row.message.timestamp
                 if row.message.elapsed is not None:
                     item["elapsed"] = row.message.elapsed
+                if getattr(row.message, "report_id", None):
+                    item["report_id"] = row.message.report_id
                 if row.message.version_id:
                     item["version_id"] = row.message.version_id
                 if getattr(row.message, "version_ids", None):
@@ -2590,6 +2600,8 @@ class ChatWindow(Navigation, QMainWindow):
                     widget.work.setText("Worked")
                     widget.append_thinking("Esta respuesta anterior no tiene duración ni actividad registradas.")
                     widget.thinking_view.setFixedHeight(54)
+                if message.get("report_id"):
+                    self._attach_report(widget, message["report_id"])
                 ids = message.get("version_ids") or [message.get("version_id")]
                 widget.version_ids = [value for value in ids if isinstance(value, str)]
                 for version_id in widget.version_ids:
@@ -3592,6 +3604,7 @@ class ChatWindow(Navigation, QMainWindow):
         self.current_message = self._add_message("assistant", phase)
         self._set_processing(True)
         self.worker = ProjectTaskWorker(self.client, self.files, phase, [], [], self.model, self.context_tokens)
+        self.worker.task_store = (self.workspace, self.chat["id"])
         self.worker.repository_job = (job, phase, self.history.entries)
         self._launch_request()
 
@@ -3834,6 +3847,8 @@ class ChatWindow(Navigation, QMainWindow):
                 except (OSError, FileAccessError) as exc:
                     response = f"No pude abrir el archivo: {exc}"
             self._set_final(response or "I did not receive a response.")
+            if result.get("_report_id") and self.current_message:
+                self._attach_report(self.current_message, result["_report_id"])
             self._remember(response or "Empty response.")
             if result.get("_preserved"):
                 self._advance_checkout = bool(self._checkout_run)
@@ -3912,7 +3927,18 @@ class ChatWindow(Navigation, QMainWindow):
         self.change_worker.start()
         self._set_processing(True)
 
+    def _attach_report(self, widget, version):
+        for entry in self.history.entries:
+            report = entry.get("validation") or {}
+            if entry["state"] == "applied" and (entry["id"] == version or report.get("upgrade_of") == version):
+                if report.get("symbols"):
+                    widget.report_id = entry["id"]
+                    add_report_button(self, widget, report)
+                break
+
     def _saved_card(self, widget, entry):
+        if not getattr(widget, "report_id", None):
+            self._attach_report(widget, entry["id"])
         def load():
             if any(value.get("sha256") and not value.get("backup") for value in entry["after"]):
                 raise FileAccessError("Esta versión no tiene copia posterior.")
@@ -4001,6 +4027,9 @@ class ChatWindow(Navigation, QMainWindow):
                       f"- {report['replacements']} ubicaciones. Se mantienen alias de compatibilidad.\n"
                       f"- Paquete actualizado: {'sí' if report['package'] else 'sin cambios'}.\n"
                       "Respaldo en Versions. Pruebas del proyecto pendientes.")
+            if report.get("symbols"):
+                detail += "\n\n" + overview(report)
+                add_report_button(self, self.current_message, report)
             if report["skipped"]:
                 detail += "\n\nPendientes por conflicto: " + ", ".join(report["skipped"][:15])
             self._set_final(detail)
