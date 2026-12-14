@@ -83,6 +83,7 @@ def compile_map(data, cancelled, progress):
 
 def prepare_rename(files, root, brand, progress, cancelled, rename_package=True, task_store=None, *, source_name=None):
     root = files.require_authorized(root)
+    generated = []
     raw, sources, packages, aliases = {}, {}, {}, {}
     progress("1/3 · Inventariando archivos y paquetes…")
     for path in files.iter_files([root]):
@@ -106,6 +107,9 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True,
             for name, targets in config.get("compilerOptions", {}).get("paths", {}).items():
                 aliases.setdefault(name, []).extend(f"{base}/{t}" for t in targets if isinstance(t, str))
         elif path.name not in {"pnpm-lock.yaml","package-lock.json"}:
+            if path.name=="mockServiceWorker.js" and "INTEGRITY_CHECKSUM" in text[:1800]:
+                generated.append(rel)
+                continue
             sources[rel] = text
     if not sources:
         return None
@@ -161,7 +165,7 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True,
     report = validate_syntax({p:v for p,v in before.items() if p.suffix == ".json"},
                              {p:v for p,v in after.items() if p.suffix == ".json"})
     report["syntax_passed"].extend(str(root / p) for p in result["output"])
-    report.update(mode=result["mode"], edges=result["edges"], reused=result["reused"],
+    report.update(generated=generated, mode=result["mode"], edges=result["edges"], reused=result["reused"],
                   symbols=result["mapping"], batches=result["batches"], source_bytes=result["bytes"],
                   queue=result["reports"], preserved_methods=result["methods"])
     report.update(replacements=result["references"], count_kind="symbol locations",

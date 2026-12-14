@@ -180,6 +180,33 @@ Nombre Nuevo: bend-charts"""
     assert '"other"' in (dest/"bend-charts"/"www"/"package.json").read_text()
     assert '/*local*/"paths":{"bend-charts"' in (dest/"bend-charts"/"www"/"tsconfig.json").read_text()
     assert '"bend-charts": path.resolve' in (dest/"bend-charts"/"vitest.config.mts").read_text()
+    # Resume from a saved chat, without an explicit orchestration flag.
+    w.new_chat()
+    w._set_access_mode("full")
+    w.composer.setPlainText(prompt.replace("bend-charts","new-charts"))
+    w.send_prompt()
+    end = time.monotonic()+30
+    while time.monotonic()<end and (w._busy() or w._checkout_run):
+        app.processEvents()
+        time.sleep(.01)
+    app.processEvents()
+    assert [m["role"] for m in w.conversation]==["user","assistant"]
+    assert w.conversation[-1].get("report_id") and w.conversation[-1]["grouped"]
+    chat_id = w.chat["id"]
+    w.new_chat()
+    w._load_chat(chat_id)
+    app.processEvents()
+    assert len(w.conversation)==2
+    w.composer.setPlainText("Ahora busca enlaces en la documentación de new-charts")
+    w.send_prompt()
+    end = time.monotonic()+10
+    while time.monotonic()<end and w._busy():
+        app.processEvents()
+        time.sleep(.01)
+    app.processEvents()
+    assert "destinos externos" in w.conversation[-1]["content"]
+    assert str(dest/"new-charts") in w.conversation[-1]["content"]
+    assert len(w.conversation)==4
     w.close()
     w.deleteLater()
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)

@@ -142,7 +142,7 @@ class RenameReport(FloatingDialog):
 def add_report_button(window, widget, report):
     if not report.get("symbols"):
         return
-    button = QPushButton(f"Ver mapa de funciones · {len(report['symbols'])}", widget)
+    button = QPushButton(f"Ver mapa de funciones · {report.get('brand', '')} · {len(report['symbols'])}", widget)
     button.setToolTip(overview(report))
     button.clicked.connect(lambda: RenameReport(report, window).exec())
     widget.layout().addWidget(button)

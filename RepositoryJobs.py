@@ -209,6 +209,8 @@ class Fork:
             message += (f"\n\n{report['batches']} grupos en serie · {report['scanned']} archivos JS/TS · "
                         f"{report['replacements']} ubicaciones editadas. "
                         f"Conservé {len(report['preserved_methods'])} métodos para mantener sus contratos.")
+            if report.get("generated"):
+                message += f" Conservé {len(report['generated'])} archivos generados con suma de integridad."
             if "edges" in report:
                 message += f" {report['mode']} · {report['edges']} relaciones de llamada resueltas."
             examples = sorted((r for r in report["symbols"] if r["status"] == "renamed"),

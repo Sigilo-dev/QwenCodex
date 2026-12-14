@@ -1241,6 +1241,11 @@ class ProjectTaskWorker(QThread):
 
     def run(self):
         try:
+            if getattr(self, "link_audit", None):
+                from RepositoryFollowup import audit_links
+                answer = audit_links(self.files, self.link_audit, self.isInterruptionRequested, self.progress.emit)
+                self.completed.emit(dict(kind="reply", message=answer, changes=[]))
+                return
             if self.repository_job:
                 job, phase, entries = self.repository_job
                 self.completed.emit(job.run(self, phase, entries))
@@ -1249,6 +1254,8 @@ class ProjectTaskWorker(QThread):
                 self.progress.emit("Preparando la respuesta…")
                 from PromptInput import draft_fields, complete_draft
                 fields = draft_fields(self.prompt)
+                from TurnPlanner import planning_notes
+                checklist = planning_notes(self)
                 messages = [dict(role="system", content=(
                     "Reply in the user's language. You are writing text only. When asked for a prompt "
                     "or template, write a standalone instruction for the future agent, then include "
@@ -1260,6 +1267,8 @@ class ProjectTaskWorker(QThread):
                         " Include these literal field labels at the end: " + ", ".join(fields)
                         if fields else ""))),
                     *self.previous, dict(role="user", content=self.prompt)]
+                if checklist:
+                    messages.insert(-1, dict(role="assistant",content="Preliminary checklist only, not completed actions.\n"+checklist))
                 result = self.client.chat(messages, self.model, self.context_tokens, self.text_chunk.emit,
                     schema={"type": "object", "properties": {"message": {"type": "string"}},
                             "required": ["message"], "additionalProperties": False},
@@ -1441,6 +1450,9 @@ class ProjectTaskWorker(QThread):
             if not (self.read_only or question or creation or self.ledger or literal_creation):
                 from RepositoryFlow import brief
                 notes = brief(self, deletion_roots, max_chars)
+                if not notes and max_chars >= 5000:
+                    from TurnPlanner import planning_notes
+                    notes = planning_notes(self)
                 max_chars -= len(notes)
             local_context = "" if literal_creation else self.files.build_context(
                 self.prompt, context_paths, max_chars, self.progress.emit, snapshots
@@ -2036,7 +2048,7 @@ class ChatWindow(Navigation, QMainWindow):
         self.access_button.clicked.connect(self._show_access_menu)
         toolbar.addWidget(self.access_button)
         self.orchestration = QPushButton("Orchestration  ×")
-        self.orchestration.setToolTip("Siguiente tarea · clonar, transformar la copia y verificar en serie. Clic para quitar.")
+        self.orchestration.setToolTip("Priorizar planificación en el siguiente mensaje. Las tareas complejas ya se coordinan automáticamente.")
         self.orchestration.clicked.connect(self.orchestration.hide)
         self.orchestration.hide()
         toolbar.addWidget(self.orchestration)
@@ -2522,6 +2534,10 @@ class ChatWindow(Navigation, QMainWindow):
                     item["timestamp"] = row.message.timestamp
                 if row.message.elapsed is not None:
                     item["elapsed"] = row.message.elapsed
+                if getattr(row.message, "grouped", False):
+                    item["grouped"] = True
+                    item["report_ids"] = getattr(row.message,"report_ids",[])
+                    item["steps"] = row.message.steps[-16:]
                 if getattr(row.message, "report_id", None):
                     item["report_id"] = row.message.report_id
                 if row.message.version_id:
@@ -2596,6 +2612,8 @@ class ChatWindow(Navigation, QMainWindow):
                 widget.setToolTip(widget.timestamp.replace("T", " ")[:19])
                 if message["role"] == "assistant" and isinstance(message.get("elapsed"), int):
                     trace = self._recent_traces.get((chat_id, widget.timestamp))
+                    if not trace and message.get("steps"):
+                        trace = (message["steps"],"")
                     if trace:
                         steps, notes = trace
                         for step in steps:
@@ -2607,10 +2625,18 @@ class ChatWindow(Navigation, QMainWindow):
                     widget.work.setText("Worked")
                     widget.append_thinking("Esta respuesta anterior no tiene duración ni actividad registradas.")
                     widget.thinking_view.setFixedHeight(54)
-                if message.get("report_id"):
-                    self._attach_report(widget, message["report_id"])
+                widget.grouped = bool(message.get("grouped"))
+                for report_id in message.get("report_ids") or [message.get("report_id")]:
+                    if report_id:
+                        self._attach_report(widget, report_id)
                 ids = message.get("version_ids") or [message.get("version_id")]
                 widget.version_ids = [value for value in ids if isinstance(value, str)]
+                if widget.grouped and widget.version_ids:
+                    widget.version_id = widget.version_ids[-1]
+                    versions = QPushButton("Versions · Ver cambios",widget)
+                    versions.clicked.connect(self.show_versions)
+                    widget.layout().addWidget(versions)
+                    continue
                 for version_id in widget.version_ids:
                     entry = next((entry for entry in self.history.entries if entry["id"] == version_id), None)
                     if entry:
@@ -3112,15 +3138,17 @@ class ChatWindow(Navigation, QMainWindow):
         self._checkout_run = None
         self._advance_checkout = False
         self.cancelled = False
+        self._plan_turn = False
+        if self._follow_repository(prompt):
+            return
         if self._resume_repository_job(prompt):
             return
         route = request_route(prompt, self.conversation)
-        if not self.orchestration.isHidden():
-            if route != "clone" or not fork_spec(prompt):
-                self._add_message("assistant", "Orchestration necesita una orden de clonar y renombrar todas las funciones, una URL de GitHub, las dos carpetas y «Nombre Nuevo». Para conversar, quita Orchestration.")
-                return
+        if route == "clone" and fork_spec(prompt):
             self._start_clone_request(prompt)
             return
+        self._plan_turn = not self.orchestration.isHidden()
+        self.orchestration.hide()
         if len(prompt) > int(self.context_tokens * 1.5):
             self._add_message(
                 "assistant",
@@ -3144,6 +3172,57 @@ class ChatWindow(Navigation, QMainWindow):
                 self._next_checkout_step()
                 return
         self._start_project_request(prompt)
+
+    def _follow_repository(self, prompt):
+        from RepositoryFollowup import intent, previous_fork, auxiliary_jobs
+        action = intent(prompt)
+        if (not action and self.chat.get("pending_aux") and
+                re.fullmatch(r"(?i)\s*(?:contin[uú]a|procede|reanuda|sigue)[.! ]*", prompt)):
+            action = "aux"
+        if not action:
+            return False
+        try:
+            job = previous_fork(self.chat["id"], self.conversation, self.history.entries)
+            if not job:
+                return False
+            if action == "aux" and not intent(prompt) and self.chat.get("pending_aux")!=job.key():
+                return False
+            if action == "links":
+                if (not re.search(r"(?i)\b(?:documentaci[oó]n|docs?|markdown|repositorio|librer[ií]a|copia|readme)\b",prompt)
+                        and job.brand.casefold() not in prompt.casefold()):
+                    return False
+                folder = job.source if re.search(r"(?i)\b(?:repositorio|librería|copia) original\b",prompt) else job.target
+                if not folder.is_dir():
+                    raise FileAccessError(f"No encuentro la carpeta {folder}.")
+                if not self._authorize_prompt_paths([str(folder)]):
+                    return True
+                self.files.task_scopes = (self.files.require_authorized(folder),)
+                self._add_message("user",prompt)
+                self.last_prompt = prompt
+                self.composer.clear()
+                self.orchestration.hide()
+                self.current_message = self._add_message("assistant","Revisando enlaces…")
+                self._set_processing(True)
+                self.worker = ProjectTaskWorker(self.client,self.files,prompt,[],[],self.model,self.context_tokens)
+                self.worker.link_audit = folder
+                self._launch_request()
+                return True
+            jobs, skipped = auxiliary_jobs(job)
+            root = validate_clone_root(job.source.parent)
+            validate_clone_root(job.target.parent)
+            detail = "\n".join(f"{repo.url} → {item.target}" for repo,item in jobs.values())
+            if self.access_mode != "full" and QMessageBox.question(
+                    self,"Orchestration",f"¿Procesar los auxiliares en serie?\nOriginales en {root}\n{detail}\nSin commit ni push.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return True
+            self.chat["pending_aux"] = job.key()
+            self.orchestration.hide()
+            self._confirm_clone_request(prompt,root,[repo for repo,_ in jobs.values()],False,
+                                        related=(jobs,skipped))
+        except (GitHubCloneError, FileAccessError, OSError) as exc:
+            self._add_message("assistant",str(exc))
+        return True
 
     def _resume_repository_job(self, prompt):
         if not re.fullmatch(r"(?i)[\s,¡!¿?.]*(?:(?:ok|ahora|por favor|s[ií])[\s,]+)*"
@@ -3192,11 +3271,15 @@ class ChatWindow(Navigation, QMainWindow):
         self._set_processing(True)
         self.worker = ProjectTaskWorker(self.client, None, prompt, [], prior,
                                         self.model, self.context_tokens)
+        self.worker.task_store = (self.workspace,self.chat["id"])
         self.worker.text_only = True
         self._launch_request()
 
     def _bounded_history_for_text(self):
+        from TurnPlanner import recall
         remaining = self.context_tokens // 2
+        if sum(len(m["content"]) for m in self.conversation)>remaining:
+            return recall(self.conversation,self.last_prompt,remaining)
         prior = []
         for item in reversed(self.conversation):
             if item.get("role") not in ("user", "assistant"):
@@ -3221,6 +3304,20 @@ class ChatWindow(Navigation, QMainWindow):
             paths = [creation.path] if Path(creation.path).is_absolute() else []
         else:
             paths = parse_prompt_paths(prompt)
+        if not paths and not checkouts and not creation:
+            from RepositoryFollowup import previous_fork
+            try:
+                last = previous_fork(self.chat["id"],self.conversation,self.history.entries)
+            except (GitHubCloneError,OSError):
+                last = None
+            if (last and self.files.working_root in (last.source,last.target) and
+                    (last.brand.casefold() in prompt.casefold() or
+                     re.search(r"(?i)\b(?:en la copia|esta librer[ií]a|la librer[ií]a modificada|en su documentaci[oó]n)\b",prompt))
+                    and not re.search(r"(?i)\boriginal\b",prompt)):
+                if not last.target.is_dir():
+                    self._add_message("assistant",f"No encuentro la copia {last.target}. Conservé el original.")
+                    return
+                paths = [str(last.target)]
         if not paths and self.files.working_root and not self.files.is_authorized(self.files.working_root):
             if not self._authorize_prompt_paths([str(self.files.working_root)]):
                 return
@@ -3258,9 +3355,15 @@ class ChatWindow(Navigation, QMainWindow):
             self._set_final(str(exc))
             self._set_processing(False)
             return
+        memory = self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else ""
+        if not checkouts and self.chat.get("context_compacted") and prior:
+            from TurnPlanner import recall
+            recent = recall(self.conversation,prompt,1100)
+            evidence = [m["content"] for m in recent if m["role"]=="assistant" and m not in prior]
+            if evidence:
+                memory = "Past replies for context only. Verify before acting.\n"+"\n".join(evidence)+"\n"+memory
         self.worker = ProjectTaskWorker(self.client, self.files, prompt, paths, prior,
-                                        self.model, self.context_tokens,
-                                        self.workspace.memory(str(self.files.working_root)) if self.chat.get("use_memory") else "")
+                                        self.model, self.context_tokens,memory)
         versions = {entry["id"]: entry for entry in self.history.entries}
         self.worker.deliveries = {}
         user_index = 0
@@ -3311,6 +3414,8 @@ class ChatWindow(Navigation, QMainWindow):
         self._launch_request()
 
     def _launch_request(self):
+        self.worker.prefer_plan = getattr(self, "_plan_turn", False)
+        self._plan_turn = False
         self.worker.thinking_chunk.connect(self._append_local_thinking)
         self.client.on_thinking = self.worker.thinking_chunk.emit if self.show_local_thinking else None
         self.worker.text_chunk.connect(self._stream_text)
@@ -3422,7 +3527,7 @@ class ChatWindow(Navigation, QMainWindow):
         )
 
     def _confirm_clone_request(self, prompt: str, root: Path,
-                               repositories: list, recorded: bool):
+                               repositories: list, recorded: bool, related=None):
         root = validate_clone_root(root)
         if len(repositories) == 1 and root.name.casefold() == repositories[0].name.casefold():
             root = root.parent
@@ -3431,7 +3536,11 @@ class ChatWindow(Navigation, QMainWindow):
         plan = CheckoutPlan(root, repositories)
         pending = plan.pending
         steps = checkout_steps(prompt)
-        if not recorded and not self.orchestration.isHidden():
+        if related:
+            plan.related, plan.skipped = related
+            plan.orchestration = True
+        elif not recorded and (not self.orchestration.isHidden() or
+                               (fork_spec(prompt) and len(plan.targets)==1 and original_folder(prompt))):
             spec = fork_spec(prompt)
             if not spec or len(plan.targets) != 1:
                 raise GitHubCloneError("Necesito un repositorio y un destino inequívocos.")
@@ -3504,6 +3613,10 @@ class ChatWindow(Navigation, QMainWindow):
         self._scroll_to_bottom()
 
     def _set_processing(self, active: bool):
+        if (not active and self._checkout_run and self._checkout_run.get("grouped")
+                and not self.cancelled and (self._advance_checkout or
+                (self.change_worker and self._batch_success))):
+            return
         self._processing = active
         if active:
             working = self.clone_message or self.current_message
@@ -3562,7 +3675,7 @@ class ChatWindow(Navigation, QMainWindow):
         plan.finish(successes)
         for project in plan.ready:
             self.workspace.add_project(project)
-        if plan.ready:
+        if plan.ready and not getattr(plan,"related",None):
             project = plan.ready[0]
             self.files.working_root = project
             self.chat["project"] = str(project)
@@ -3605,7 +3718,10 @@ class ChatWindow(Navigation, QMainWindow):
         if self.clone_plan_worker is not None or self.clone_worker is not None:
             return
         continuation, self._clone_next = self._clone_next, None
-        self._set_processing(False)
+        if continuation and getattr(continuation[1],"orchestration",None) and not self.cancelled:
+            continuation[1].message = self.clone_message
+        else:
+            self._set_processing(False)
         self.clone_message = None
         self.clone_root = None
         self._checkout_plan = None
@@ -3617,6 +3733,12 @@ class ChatWindow(Navigation, QMainWindow):
             self._begin_repository_jobs(steps, plan, self.last_prompt)
 
     def _begin_repository_jobs(self, steps, plan, original):
+        if getattr(plan,"related",None):
+            units = [(phase,path) for path,(_,job) in plan.related.items() for phase in job.phases()]
+            self._checkout_run = dict(steps=units, plan=plan,index=0,job=None,reports=list(plan.skipped),
+                                      allowed=True,automatic=True,grouped=True,message=plan.message)
+            self._next_checkout_step()
+            return
         spec = fork_spec(original)
         job = None
         if spec and len(plan.targets) == 1:
@@ -3628,7 +3750,8 @@ class ChatWindow(Navigation, QMainWindow):
             units = list(split_checkouts(steps, plan))
         automatic = bool(job and getattr(plan, "orchestration", None) == job.key())
         self._checkout_run = {"steps": units, "plan": plan, "index": 0, "job": job, "reports": [],
-                              "allowed": automatic, "automatic": automatic}
+                              "allowed": automatic, "automatic": automatic, "grouped":bool(job),
+                              "message":getattr(plan,"message",None)}
         self._next_checkout_step()
 
     def _start_repository_unit(self, job, phase):
@@ -3644,7 +3767,11 @@ class ChatWindow(Navigation, QMainWindow):
         self._omitted_delete = False
         self._stream_buffer = ""
         self.last_prompt = phase
-        self.current_message = self._add_message("assistant", phase)
+        run = self._checkout_run
+        if not run.get("message"):
+            run["message"] = self._add_message("assistant",phase)
+        self.current_message = run["message"]
+        self.current_message.grouped = True
         self._set_processing(True)
         self.worker = ProjectTaskWorker(self.client, self.files, phase, [], [], self.model, self.context_tokens)
         self.worker.task_store = (self.workspace, self.chat["id"])
@@ -3669,8 +3796,13 @@ class ChatWindow(Navigation, QMainWindow):
             step, project = run["steps"][run["index"]]
             run["index"] += 1
             number = f'{run["index"]}/{len(run["steps"])}'
+            if getattr(plan,"related",None):
+                run["job"] = plan.related[project][1]
+                if project in run.setdefault("failed",set()):
+                    continue
             self.files.blocked_checkouts = tuple(p for p in plan.targets if p != project)
             if project not in plan.ready or not verified_checkout(project, plan.targets[project]):
+                run.setdefault("failed",set()).add(project)
                 run["reports"].append(f"⚠ {project.name} · origen no verificado")
                 continue
             try:
@@ -3684,7 +3816,20 @@ class ChatWindow(Navigation, QMainWindow):
             except (FileAccessError, OSError) as exc:
                 run["reports"].append(f"⚠ Paso {number} detenido. {exc}")
                 break
-        if run["reports"] and (not run["job"] or any(r.startswith("⚠") for r in run["reports"])):
+        if run.get("grouped") and run.get("message"):
+            self.current_message = run["message"]
+            if getattr(plan,"related",None):
+                run["reports"].insert(0,f"**Auxiliares verificados · {len(run.get('verified',set()))}/{len(plan.targets)}**")
+                run["reports"].append("Pruebas funcionales pendientes.")
+            if run["reports"]:
+                self._set_final("\n\n".join(run["reports"]))
+            if getattr(plan,"related",None) and len(run.get("verified",set())) == len(plan.targets):
+                self.chat.pop("pending_aux",None)
+            if getattr(self.current_message,"version_ids",None):
+                versions = QPushButton("Versions · Ver cambios",self.current_message)
+                versions.clicked.connect(self.show_versions)
+                self.current_message.layout().addWidget(versions)
+        elif run["reports"] and (not run["job"] or any(r.startswith("⚠") for r in run["reports"])):
             self._add_message("assistant", "\n\n".join(run["reports"]))
         self._checkout_run = None
         self._remember("")
@@ -3896,6 +4041,15 @@ class ChatWindow(Navigation, QMainWindow):
                 except (OSError, FileAccessError) as exc:
                     response = f"No pude abrir el archivo: {exc}"
             self._set_final(response or "I did not receive a response.")
+            if self._checkout_run and self._checkout_run.get("grouped") and result.get("_report_id"):
+                run = self._checkout_run
+                if getattr(run["plan"],"related",None):
+                    report = next((e.get("validation",{}) for e in self.history.entries
+                                   if e["id"]==result["_report_id"]),{})
+                    run["reports"].append(f"✓ Copia verificada · `{run['job'].target}` · {report.get('renamed',0)} funciones")
+                else:
+                    run["reports"].append(response)
+                run.setdefault("verified",set()).add(run["job"].key())
             if result.get("_report_id") and self.current_message:
                 self._attach_report(self.current_message, result["_report_id"])
             self._remember(response or "Empty response.")
@@ -3962,7 +4116,8 @@ class ChatWindow(Navigation, QMainWindow):
                 self._set_processing(False)
                 self._release_task_access()
                 return
-        if self.current_message and not self.current_message.preview:
+        if self.current_message and not self.current_message.preview and not (
+                self._checkout_run and self._checkout_run.get("grouped")):
             panel = DiffPreviewPanel(plan, self.current_message)
             panel.finish("Validated proposal", collapse=True)
             self.current_message.preview = panel
@@ -3982,6 +4137,7 @@ class ChatWindow(Navigation, QMainWindow):
             if entry["state"] == "applied" and (entry["id"] == version or report.get("upgrade_of") == version):
                 if report.get("symbols"):
                     widget.report_id = entry["id"]
+                    widget.report_ids = list(dict.fromkeys([*getattr(widget,"report_ids",[]),entry["id"]]))
                     add_report_button(self, widget, report)
                 break
 
@@ -4076,7 +4232,7 @@ class ChatWindow(Navigation, QMainWindow):
                       f"- {report['replacements']} ubicaciones. Se mantienen alias de compatibilidad.\n"
                       f"- Paquete actualizado: {'sí' if report['package'] else 'sin cambios'}.\n"
                       "Respaldo en Versions. Pruebas del proyecto pendientes.")
-            if report.get("symbols"):
+            if report.get("symbols") and not report.get("fork_id"):
                 detail += "\n\n" + overview(report)
                 add_report_button(self, self.current_message, report)
             if report["skipped"]:
@@ -4144,6 +4300,12 @@ class ChatWindow(Navigation, QMainWindow):
         self.conversation = list(self.chat.get("messages", []))
 
     def _failed(self, message: str):
+        run = self._checkout_run
+        if run and getattr(run.get("plan"),"related",None) and not self.cancelled:
+            project = run["steps"][run["index"]-1][1]
+            run["failed"].add(project)
+            run["reports"].append(f"⚠ {project.name} · {message}")
+            self._advance_checkout = True
         text = message
         if message.startswith("Conflict in "):
             text = "No apliqué el parche porque el fragmento no es único o cambió.\n\n" + message[12:]
