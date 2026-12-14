@@ -49,6 +49,7 @@ from GitHubClone import (
 from OllamaClient import OllamaClient, OllamaStatusWorker, OllamaResponseError, expanded_context
 from Workspace import Workspace, MODEL, needs_approval, installation_dir
 from TaskLedger import TaskLedger, TaskBlockWorker
+from RepositoryJobs import Fork, fork_spec, primary_repositories, original_folder, split_checkouts
 
 
 def load_instructions() -> str:
@@ -1229,6 +1230,7 @@ class ProjectTaskWorker(QThread):
         self.read_only = False
         self.after_clone = False
         self.text_only = False
+        self.repository_job = None
         self.compact_documents = False
         self.deliveries = None
         self.saved_files = {}
@@ -1238,6 +1240,10 @@ class ProjectTaskWorker(QThread):
 
     def run(self):
         try:
+            if self.repository_job:
+                job, phase, entries = self.repository_job
+                self.completed.emit(job.run(self, phase, entries))
+                return
             if self.text_only:
                 self.progress.emit("Preparando la respuesta…")
                 from PromptInput import draft_fields, complete_draft
@@ -1407,7 +1413,16 @@ class ProjectTaskWorker(QThread):
             budget = self.context_tokens * 2 - len(instructions) - len(self.prompt) - 1800
             previous = list(self.previous)
             from RepositoryIntelligence import ContextManager
-            previous = ContextManager.compact(previous, max(0, budget // 3))
+            # Reserve actual room for all user constraints before spending tokens on files.
+            required = sum(len(m["content"]) for m in previous if m["role"] == "user")
+            while budget < required + min(len(self.memory), 1500) + 1800:
+                larger = expanded_context(self.context_tokens, self.model_limit)
+                if larger <= self.context_tokens:
+                    break
+                self.progress.emit(f"Ampliando contexto a {larger:,} tokens para conservar las instrucciones…")
+                budget += 2 * (larger - self.context_tokens)
+                self.context_tokens = larger
+            previous = ContextManager.compact(previous, max(required, budget // 3))
             memory = self.memory[:1500]
             max_chars = min(max(24000, self.context_tokens), budget - sum(len(item["content"]) for item in previous) - len(memory))
             if max_chars < 1500:
@@ -3083,6 +3098,8 @@ class ChatWindow(Navigation, QMainWindow):
                 "The instruction exceeds the available context. Shorten the prompt or increase the context in Context settings.",
             )
             return
+        if self._resume_repository_job(prompt):
+            return
         route = request_route(prompt, self.conversation)
         if route == "text":
             self._start_text_request(prompt)
@@ -3101,6 +3118,36 @@ class ChatWindow(Navigation, QMainWindow):
                 self._next_checkout_step()
                 return
         self._start_project_request(prompt)
+
+    def _resume_repository_job(self, prompt):
+        if not re.fullmatch(r"(?i)[\s,¡!¿?.]*(?:(?:ok|ahora|por favor|s[ií])[\s,]+)*"
+                            r"(?:contin[uú]a|reanuda|sigue|continue|resume|haz (?:el )?renombrado)"
+                            r"(?: (?:la tarea|con el renombrado|y d[eé]jalos listos))?[\s.!]*", prompt):
+            return False
+        for msg in reversed(self.conversation):
+            if msg["role"] != "user":
+                continue
+            original = msg["content"]
+            if re.match(r"(?i)^(?:ok|ahora|contin[uú]a|reanuda|sigue|resume|continue|haz el renombrado)\b", original) and len(original) < 80:
+                continue
+            try:
+                if request_route(original) != "clone" or not fork_spec(original):
+                    return False
+                repos = primary_repositories(original)
+                root = original_folder(original)
+                if len(repos) != 1 or not root:
+                    return False
+                project = root / repos[0].name
+                if self.files.working_root != project or not verified_checkout(project, repos[0]):
+                    return False
+                plan = CheckoutPlan(root, repos)
+            except (GitHubCloneError, OSError):
+                return False
+            self._add_message("user", prompt)
+            self.composer.clear()
+            self._begin_repository_jobs(checkout_steps(original), plan, original)
+            return True
+        return False
 
     def _start_text_request(self, prompt):
         # No project memory, path grants, indexing, clone planner or task ledger.
@@ -3249,11 +3296,12 @@ class ChatWindow(Navigation, QMainWindow):
     def _start_clone_request(self, prompt: str):
         self._clone_next = None
         try:
-            repositories = extract_github_repositories(prompt)
+            repositories = primary_repositories(prompt)
             if re.search(r"(?i)(?<![\w])[a-z]:(?![\\/])\w", prompt):
                 raise GitHubCloneError("Incomplete Windows path. Include the slash after the drive letter, e.g. E:/OriginalLibraries.")
             try:
-                candidates = clone_candidates(prompt)
+                original = original_folder(prompt) if fork_spec(prompt) else None
+                candidates = [original] if original else clone_candidates(prompt)
             except GitHubCloneError:
                 value, ok = QInputDialog.getText(self, "GitHub", "Carpeta de destino para la clonación")
                 if not ok or not value.strip():
@@ -3269,7 +3317,7 @@ class ChatWindow(Navigation, QMainWindow):
                     return
                 root = Path(selected)
             elif root is None:
-                root = extract_destination_folder(prompt)
+                root = candidates[0] if original else extract_destination_folder(prompt)
             if root is None:
                 if parse_prompt_paths(prompt):
                     raise GitHubCloneError("No pude identificar el destino. Usa una ruta como E:/Repos.")
@@ -3513,8 +3561,39 @@ class ChatWindow(Navigation, QMainWindow):
         self._release_task_access()
         if continuation and not self.cancelled:
             steps, plan = continuation
-            self._checkout_run = {"steps": steps, "plan": plan, "index": 0}
-            self._next_checkout_step()
+            self._begin_repository_jobs(steps, plan, self.last_prompt)
+
+    def _begin_repository_jobs(self, steps, plan, original):
+        spec = fork_spec(original)
+        job = None
+        if spec and len(plan.targets) == 1:
+            source = next(iter(plan.targets))
+            brand, target = spec
+            job = Fork(source, target, brand, original, self.chat["id"])
+            units = [(phase, source) for phase in job.phases()]
+        else:
+            units = list(split_checkouts(steps, plan))
+        self._checkout_run = {"steps": units, "plan": plan, "index": 0, "job": job, "reports": []}
+        self._next_checkout_step()
+
+    def _start_repository_unit(self, job, phase):
+        if not self._checkout_run.get("allowed") and not self._authorize_prompt_paths([str(job.target.parent)]):
+            self._checkout_run = None
+            self._release_task_access()
+            return
+        self._checkout_run["allowed"] = True
+        self.files.authorize_root(job.target.parent)
+        self.files.task_scopes = (job.source, job.target)
+        self.files.cancelled = lambda: self.cancelled
+        self._remaining_batches = []
+        self._omitted_delete = False
+        self._stream_buffer = ""
+        self.last_prompt = phase
+        self.current_message = self._add_message("assistant", phase)
+        self._set_processing(True)
+        self.worker = ProjectTaskWorker(self.client, self.files, phase, [], [], self.model, self.context_tokens)
+        self.worker.repository_job = (job, phase, self.history.entries)
+        self._launch_request()
 
     def _next_checkout_step(self):
         run = self._checkout_run
@@ -3530,35 +3609,27 @@ class ChatWindow(Navigation, QMainWindow):
             run["index"] += 1
             self._start_project_request(step)
             return
-        projects = []
-        self.files.blocked_checkouts = tuple(plan.blocked)
-        for project in plan.ready:
-            try:
-                if not verified_checkout(project, plan.targets[project]):
-                    raise FileAccessError(f"El origen de {project} ya no se puede verificar.")
-                self.files.authorize_root(project)
-                projects.append(project)
-            except (FileAccessError, OSError) as exc:
-                self.files.blocked_checkouts += (project,)
-                self._add_message("assistant", f"⚠ {exc}")
-        while projects and run["index"] < len(run["steps"]):
-            step = run["steps"][run["index"]]
+        while run["index"] < len(run["steps"]):
+            step, project = run["steps"][run["index"]]
             run["index"] += 1
             number = f'{run["index"]}/{len(run["steps"])}'
-            # Never redirect an instruction naming only a blocked repo to a sibling.
-            def named(path):
-                return re.search(r"(?i)(?<![\w.-])" + re.escape(path.name) + r"(?![\w.-])", step)
-            selected = [p for p in projects if named(p)]
-            if not selected and any(named(p) for p in self.files.blocked_checkouts):
-                self._add_message("assistant", f"⚠ Paso {number} pendiente por destino no verificado.")
+            self.files.blocked_checkouts = tuple(p for p in plan.targets if p != project)
+            if project not in plan.ready or not verified_checkout(project, plan.targets[project]):
+                run["reports"].append(f"⚠ {project.name} · origen no verificado")
                 continue
             try:
-                self._start_project_request(step, checkouts=selected or projects)
-                self._task_progress(f"Paso {number} · Revisando archivos…")
+                self.files.authorize_root(project)
+                if run["job"]:
+                    self._start_repository_unit(run["job"], step)
+                else:
+                    self._start_project_request(step, checkouts=[project])
+                self._task_progress(f"Paso {number} · {project.name} · {step[:60]}")
                 return
             except (FileAccessError, OSError) as exc:
-                self._add_message("assistant", f"⚠ Paso {number} detenido. {exc}")
+                run["reports"].append(f"⚠ Paso {number} detenido. {exc}")
                 break
+        if run["reports"] and (not run["job"] or any(r.startswith("⚠") for r in run["reports"])):
+            self._add_message("assistant", "\n\n".join(run["reports"]))
         self._checkout_run = None
         self._remember("")
         self._release_task_access()
@@ -3570,7 +3641,13 @@ class ChatWindow(Navigation, QMainWindow):
             if self._omitted_delete:
                 self._advance_checkout = True
                 return
-            if len(run["steps"]) > 1:
+            if run.get("job"):
+                self._advance_checkout = True
+                return
+            if run.get("plan") and len(run["steps"]) > 1:
+                phase, project = run["steps"][run["index"]-1]
+                run["reports"].append(f'✓ Paso {run["index"]}/{len(run["steps"])} verificado · {project.name}')
+            elif len(run["steps"]) > 1:
                 self._add_message("assistant", f'✓ Paso {run["index"]}/{len(run["steps"])} verificado')
             self._remember("")
             self._advance_checkout = True
@@ -3585,7 +3662,8 @@ class ChatWindow(Navigation, QMainWindow):
 
     def _bounded_history(self) -> list[dict[str, str]]:
         from RepositoryIntelligence import ContextManager
-        budget = max(1000, self.context_tokens // 2)
+        required = sum(len(m["content"]) for m in self.conversation if m["role"] == "user")
+        budget = max(1000, self.context_tokens // 2, required)
         compacted = ContextManager.compact(self.conversation, budget, self.context_turns)
         self.chat["context_compacted"] = len(compacted) < len(self.conversation)
         self._render_context()
@@ -3764,6 +3842,19 @@ class ChatWindow(Navigation, QMainWindow):
             elif self._checkout_run and response and re.match(
                     r"(?i)^(?:analiza|revisa|explica|busca|analyze|review|explain|find)\b", self.last_prompt):
                 self._advance_checkout = True
+            elif self._checkout_run and self._checkout_run.get("plan"):
+                run = self._checkout_run
+                index = run["index"] - 1
+                step, project = run["steps"][index]
+                if not run["job"] and index not in run.setdefault("retried", set()):
+                    run["retried"].add(index)
+                    run["steps"][index] = (step + "\nLa inspección anterior no produjo cambios. "
+                        "Entrega una propuesta concreta o identifica el impedimento exacto.", project)
+                    run["index"] -= 1
+                    self._advance_checkout = True
+                else:
+                    run["reports"].append(f"⚠ {project.name} · sin cambios verificados. {response[:200]}")
+                    self._advance_checkout = True
 
     def _show_change_preview(self, plan, ledger):
         panel = DiffPreviewPanel(plan, self.current_message)
@@ -3892,6 +3983,10 @@ class ChatWindow(Navigation, QMainWindow):
             self._set_final(f"{action} `{path}`. Puedes deshacer el cambio desde Versions.")
         else:
             self._set_final(f"Actualicé y verifiqué **{len(applied)} archivos**. Guardé la versión anterior en Versions.")
+        if report.get("fork_id") and self._checkout_run and self._checkout_run.get("job"):
+            self._set_final(f"✓ {report['phase']} · {self._checkout_run['job'].target}")
+            if report["phase"] == "Referencias y documentación":
+                self._checkout_run["index"] -= 1
         if report.get("project_replacement"):
             self._set_final(f"**{report['project_replacement']}**\n\n"
                             f"Verifiqué {report['replacements']} reemplazos en {len(applied)} archivos "

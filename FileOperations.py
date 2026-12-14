@@ -155,12 +155,15 @@ def tree_file_hash(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def tree_fingerprint(root: Path, include_repository=False) -> dict[str, str]:
+def tree_fingerprint(root: Path, include_repository=False, *, clean_checkout=False) -> dict[str, str]:
     result = {}
     total = 0
     def fail(error):
         raise error
     for current, dirs, files in os.walk(root, followlinks=False, onerror=fail):
+        if clean_checkout:
+            dirs[:] = [d for d in dirs if d.casefold() not in {".git", "node_modules", ".venv"}]
+            files = [f for f in files if f.casefold() != ".git"]
         for name in dirs + files:
             path = Path(current) / name
             if is_link(path):
@@ -1090,7 +1093,7 @@ class FileOperations:
                                deleted_files=tuple(deletions), bulk=bulk, validation=validation, task_scopes=tuple(self.task_scopes),
                                exclusive_creations=tuple(exclusive_creations))
 
-    def _prepare_copy(self, source, destination, label):
+    def _prepare_copy(self, source, destination, label, *, clean_checkout=False):
         overwrite = self.full_access and source.is_file() and destination.is_file()
         if (destination.exists() and not overwrite) or self._is_within(destination, source):
             raise FileAccessError("Destination exists or is inside the source. Choose another path.")
@@ -1112,8 +1115,10 @@ class FileOperations:
         if not source.is_dir() or source == Path(source.anchor) or any(
                 self._is_within(p, source) for p in self.protected_roots):
             raise FileAccessError("Missing or protected copy source.")
-        fingerprint = tree_fingerprint(source, self.full_access)
-        operation = {"operation": "copy_directory", "path": str(source), "include_repository": self.full_access,
+        include = self.full_access and not clean_checkout
+        fingerprint = tree_fingerprint(source, include, clean_checkout=clean_checkout)
+        operation = {"operation": "copy_directory", "path": str(source), "include_repository": include,
+                     "clean_checkout": clean_checkout,
                      "destination": str(destination), "fingerprint": fingerprint}
         return PreparedChanges({}, {}, {}, {source: f"{preview}\n{len(fingerprint)} entries"},
                                label, operation, task_scopes=tuple(self.task_scopes))
@@ -1291,7 +1296,8 @@ class FileOperations:
             if source.exists():
                 raise FileAccessError("The folder appeared after preview.")
         elif ((operation["operation"] != "archive_directory" and destination.exists())
-              or tree_fingerprint(source, operation.get("include_repository", False)) != operation["fingerprint"]):
+              or tree_fingerprint(source, operation.get("include_repository", False),
+                                  clean_checkout=operation.get("clean_checkout", False)) != operation["fingerprint"]):
             raise FileAccessError("The folder changed after preview.")
         if operation["operation"] != "mkdir" and self._is_within(history.storage_dir.resolve(), source):
             raise FileAccessError("The source contains the backup storage.")
@@ -1310,7 +1316,8 @@ class FileOperations:
             elif operation["operation"] == "copy_directory":
                 with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
                     candidate = Path(stage) / "tree"
-                    shutil.copytree(source, candidate, symlinks=True)
+                    ignore = shutil.ignore_patterns(".git", "node_modules", ".venv") if operation.get("clean_checkout") else None
+                    shutil.copytree(source, candidate, symlinks=True, ignore=ignore)
                     if tree_fingerprint(candidate, operation.get("include_repository", False)) != operation["fingerprint"]:
                         raise FileAccessError("Copy verification failed. Source changed during copy.")
                     self.require_authorized(destination)
