@@ -101,3 +101,85 @@ def test_form_completion_preserves_existing_fields():
     result = complete_draft("Mi prompt. GitHub Link: [URL]", fields)
     assert result.count("GitHub Link") == 1 and "Nombre nuevo:" in result
     assert not draft_fields("Compara estas dos líneas:\nNombre:\nOtra:")
+
+
+def test_documentation_subtask_is_not_a_drafting_request():
+    order = ("Eres un ingeniero. Base preparada para futuras modificaciones.\n"
+             "Clona el repositorio original https://github.com/example/demo.\n"
+             "Actualiza ejemplos de uso, nombres de funciones, instrucciones de instalación.")
+    assert request_route(order) == "clone"
+    assert request_route("Redacta un prompt.\n"+order) == "text"
+    assert request_route("No ejecutes nada.\n"+order) == "text"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows checkout paths")
+def test_orchestration_resume_with_one_approval(tmp_path, monkeypatch):
+    global _APP
+    import time
+    app = _APP = QApplication.instance() or QApplication([])
+    store = Workspace(tmp_path / "LocalWorkspace")
+    monkeypatch.setattr(ui, "Workspace", lambda: store)
+    monkeypatch.setattr(ui.ChatWindow, "_check_status", lambda self: None)
+    w = ui.ChatWindow()
+    w._set_access_mode("ask")
+    root = tmp_path / "OriginalLibraries"
+    dest = tmp_path / "BendCustomLibraries"
+    dest.mkdir()
+    repo = root / "demo"
+    git = repo / ".git"
+    git.mkdir(parents=True)
+    (git / "HEAD").write_text("ref: refs/heads/main")
+    (git / "config").write_text('[remote "origin"]\nurl=https://github.com/example/demo.git')
+    code = "/** See {@link clampViewport} */\nexport function clampViewport(x:number){return x}"
+    (repo / "chart.ts").write_text(code)
+    (repo / "package.json").write_text('{"name":"demo"}')
+    (repo / "README.md").write_text("demo")
+    web = repo / "www"
+    web.mkdir()
+    (web / "package.json").write_text('{"name":"other"}')
+    (web / "tsconfig.json").write_text('{"compilerOptions":{/*local*/"paths":{"demo":["../src"],}}}')
+    (repo / "vitest.config.mts").write_text("export default {alias:{demo: path.resolve(root,'src')}}")
+    prompt = f"""Base preparada para futuras modificaciones.
+Clona el repositorio original en {root}.
+Guarda el resultado en {dest}.
+Cambia los nombres de todas las funciones.
+Actualiza documentación e instrucciones de instalación.
+GitHub Link: https://github.com/example/demo
+Auxiliares: https://github.com/other/reference
+Nombre Nuevo: bend-charts"""
+    questions = []
+    monkeypatch.setattr(ui.QMessageBox, "question",
+                        lambda owner,title,*a:questions.append(title) or ui.QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(w.client, "chat", lambda *a,**kw:pytest.fail("Unexpected model dispatch"))
+    w.conversation = [dict(role="user",content=prompt),dict(role="assistant",content="Plan"),
+                      dict(role="user",content="Procede"),dict(role="assistant",content="Iniciando")]
+    from PySide6.QtCore import QTimer
+    def enable():
+        menu = app.activePopupWidget()
+        try:
+            next(a for a in menu.actions() if a.text()=="Orchestration").trigger()
+        finally:
+            menu.close()
+    QTimer.singleShot(50, enable)
+    w.attach_button.click()
+    assert not w.orchestration.isHidden()
+    w.composer.setPlainText("Procede")
+    w.send_prompt()
+    end = time.monotonic()+30
+    while time.monotonic() < end and (w._busy() or w._checkout_run):
+        app.processEvents()
+        time.sleep(.01)
+    app.processEvents()
+    assert questions == ["Orchestration"]
+    assert w.orchestration.isHidden() and w.access_mode == "ask"
+    assert "Copia verificada" in w.conversation[-1]["content"], w.conversation[-1]
+    assert (repo / "chart.ts").read_text() == code
+    assert "{@link bendChartsClampViewport}" in (dest/"bend-charts"/"chart.ts").read_text()
+    assert not (root/"reference").exists()
+    assert '"bend-charts"' in (dest/"bend-charts"/"package.json").read_text()
+    assert '"other"' in (dest/"bend-charts"/"www"/"package.json").read_text()
+    assert '/*local*/"paths":{"bend-charts"' in (dest/"bend-charts"/"www"/"tsconfig.json").read_text()
+    assert '"bend-charts": path.resolve' in (dest/"bend-charts"/"vitest.config.mts").read_text()
+    w.close()
+    w.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)

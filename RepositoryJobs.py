@@ -119,7 +119,7 @@ class Fork:
             if phase in stages and phase != "Referencias y documentación":
                 return self.reply(f"✓ {phase} ya registrado en Versions.")
             if phase == "Funciones y paquetes":
-                plan = prepare_rename(files, dst, self.brand, progress, cancelled, True, getattr(worker, "task_store", None))
+                plan = prepare_rename(files, dst, self.brand, progress, cancelled, True, getattr(worker, "task_store", None), source_name=src.name)
                 if isinstance(plan, str):
                     return self.reply(plan)
                 if plan is None:
@@ -156,6 +156,8 @@ class Fork:
         for path in files.iter_files([self.target]):
             if cancelled():
                 raise FileAccessError("Cancelado.")
+            if not moved and (not docs or path.suffix.lower() != ".md"):
+                continue
             if path.suffix.lower() not in {".md", ".json", ".yaml", ".yml", ".js", ".mjs", ".ts", ".tsx", ".cjs"}:
                 continue
             if re.search("(?i)license|notice|credits|authors|copyright", path.name):

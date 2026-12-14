@@ -1,6 +1,6 @@
 // Only virtual project files are visible to TypeScript. No plugins, project scripts or tsconfig execution.
 const ts = require('./node_modules/typescript/lib/typescript.js');
-const { files, brand, paths, packageRename } = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const { files, brand, paths, packageRename, configs = {} } = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const sources = new Map(Object.entries(files).map(([p,t]) => ['/'+p, ts.ScriptSnapshot.fromString(t)]));
 let revision=1;
 const service = ts.createLanguageService({
@@ -49,6 +49,12 @@ function packageReferences(source) {
   const { old, replacement } = packageRename;
   const filename = source.fileName.slice(1);
   for (const node of traverse(source)) {
+    if (ts.isPropertyAssignment(node) && node.name.text === old &&
+        /(?:^|\/)(?:vite|vitest)\.config\.[cm]?[jt]s$/.test(filename) &&
+        ts.isCallExpression(node.initializer) &&
+        /^(?:path\.)?(resolve|join)$/.test(node.initializer.expression.getText(source))) {
+      addEdit(filename, node.name.getStart(source), node.name.getWidth(source), JSON.stringify(replacement));
+    }
     if (!ts.isStringLiteral(node) && !ts.isTemplateExpression(node)) continue;
     const parent = node.parent;
     if (ts.isStringLiteral(node)) {
@@ -286,12 +292,38 @@ for (const [p,map] of edits) {
   }
   sources.set('/'+p,ts.ScriptSnapshot.fromString(output[p]));
 }
+// Read JSONC through TypeScript so comments and trailing commas survive.
+if (packageRename) {
+  const {old,replacement} = packageRename;
+  for (const [p,text] of Object.entries(configs)) {
+    const config = ts.parseJsonText(p,text);
+    const root = config.statements[0]?.expression;
+    const field = (obj,key)=>obj?.properties?.find(n=>n.name?.text===key)?.initializer;
+    const aliases = field(field(root,'compilerOptions'),'paths');
+    let updated = text;
+    for (const prop of [...(aliases?.properties || [])].reverse()) {
+      const key = prop.name?.text;
+      if (key!==old && !key?.startsWith(old+'/')) continue;
+      const name = replacement+key.slice(old.length);
+      if (field(aliases,name)) throw Error('Duplicate alias in '+p);
+      updated = updated.slice(0,prop.name.getStart(config))+JSON.stringify(name)+updated.slice(prop.name.end);
+    }
+    if (updated!==text) {
+      if (ts.parseJsonText(p,updated).parseDiagnostics.length) throw Error('Invalid tsconfig '+p);
+      output[p] = updated;
+    }
+  }
+  for (const key of Object.keys(paths)) {
+    if (key===old || key.startsWith(old+'/')) paths[replacement+key.slice(old.length)]=paths[key];
+  }
+}
 revision++;
 const checked = service.getProgram(), after = checked.getTypeChecker();
 function resolveNew(p, start, offset, next) {
   const file = checked.getSourceFile('/'+p);
   const pos = translated.get(p+':'+start)+offset;
-  const token = ts.getTokenAtPosition(file,pos);
+  // JSDoc links are identifiers inside trivia, not regular syntax tokens.
+  const token = ts.getTouchingPropertyName(file,pos);
   if(token.text!==next) throw Error('Unexpected identifier at '+p+':'+pos+' expected '+next);
   const sym = after.getSymbolAtLocation(token);
   return sym && (sym.flags & ts.SymbolFlags.Alias) ? after.getAliasedSymbol(sym) : sym;

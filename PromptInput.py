@@ -101,7 +101,14 @@ def request_route(prompt, history=()):
     text = process_input(prompt).text
     # Keep quoted content for inference but exclude it from operation detection.
     prose = _TOKEN.sub(lambda m: " " if m["protected"] else m[0], text).strip()
+    # A later documentation step ("instrucciones de instalación") is not
+    # a request to draft the task. Keep explicit writing and no-action guards.
+    order = _CLONE_ORDER.search(prose)
     subject = _DRAFT.search(prose)
+    if (order and subject and order.start() < subject.start()
+            and subject[0].casefold() == "instrucciones"
+            and re.match(r"(?i)\s+de\s+(?:instalaci[oó]n|uso|compilaci[oó]n)\b", prose[subject.end():])):
+        subject = _DRAFT.search(prose, subject.end())
     git_reference = re.search(r"\b(?:github|git|repository|repositorio|repo)\b", text, re.I)
     if (_NO_ACTION.search(prose) or
             (subject and (subject.start() == 0 or _WRITING.search(prose[:subject.start()])))):

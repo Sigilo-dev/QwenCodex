@@ -81,7 +81,7 @@ def compile_map(data, cancelled, progress):
     return json.loads(output)
 
 
-def prepare_rename(files, root, brand, progress, cancelled, rename_package=True, task_store=None):
+def prepare_rename(files, root, brand, progress, cancelled, rename_package=True, task_store=None, *, source_name=None):
     root = files.require_authorized(root)
     raw, sources, packages, aliases = {}, {}, {}, {}
     progress("1/3 · Inventariando archivos y paquetes…")
@@ -89,7 +89,7 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True,
         if cancelled():
             raise FileAccessError("Cancelado.")
         rel = path.relative_to(root).as_posix()
-        if path.suffix.lower() not in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} and path.name not in {
+        if path.suffix.lower() not in {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"} and path.name not in {
                 "package.json", "tsconfig.json", "pnpm-lock.yaml", "package-lock.json"}:
             continue
         files.require_task_scope(path)
@@ -109,7 +109,7 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True,
             sources[rel] = text
     if not sources:
         return None
-    old = next((name for name in packages if name == root.name.lower()), None)
+    old = next((name for name in packages if name == (source_name or root.name).lower()), None)
     if not old:
         old = next((name for name in packages if name + "-monorepo" in packages), None)
     if not old and len(packages) == 1:
@@ -125,7 +125,10 @@ def prepare_rename(files, root, brand, progress, cancelled, rename_package=True,
     progress(f"2/3 · {len(raw)} archivos · {size/1024:.0f} KiB · Organizando grupos de símbolos…")
     package_rename = {"old": old, "replacement": brand} if old else None
     from RepositoryFlow import compile_graph, database
-    result = compile_graph(dict(files=sources, brand=brand, paths=aliases, packageRename=package_rename),
+    configs = {p.relative_to(root).as_posix(): decode_text(v).text for p,v in raw.items()
+               if p.name == "tsconfig.json"} if old else {}
+    result = compile_graph(dict(files=sources, brand=brand, paths=aliases, packageRename=package_rename,
+                                configs=configs),
                            root, database(task_store), compile_map, cancelled, progress)
     progress(f"3/3 · Validando {result['renamed']} funciones y sus referencias…")
     before, after = {}, {}

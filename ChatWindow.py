@@ -2035,6 +2035,11 @@ class ChatWindow(Navigation, QMainWindow):
         self.access_button.setIconSize(QSize(16, 16))
         self.access_button.clicked.connect(self._show_access_menu)
         toolbar.addWidget(self.access_button)
+        self.orchestration = QPushButton("Orchestration  ×")
+        self.orchestration.setToolTip("Siguiente tarea · clonar, transformar la copia y verificar en serie. Clic para quitar.")
+        self.orchestration.clicked.connect(self.orchestration.hide)
+        self.orchestration.hide()
+        toolbar.addWidget(self.orchestration)
         self._build_access_menu()
         saved_mode = self.workspace.state.get("settings", {}).get("access_mode", "ask")
         self._set_access_mode(saved_mode if saved_mode in {"ask", "auto", "full"} else "ask")
@@ -2484,6 +2489,7 @@ class ChatWindow(Navigation, QMainWindow):
                 self._draft_timer.stop()
                 self._release_task_access()
                 self._clear_messages()
+                self.orchestration.hide()
                 self.chat = self.workspace.new_chat(str(self.files.working_root))
                 self.conversation.clear()
                 self.client = OllamaClient()
@@ -2571,6 +2577,7 @@ class ChatWindow(Navigation, QMainWindow):
             self._restoring = True
             self.current_message = self.clone_message = None
             self._clear_messages()
+            self.orchestration.hide()
             self.chat = chat
             self.client.mtp_enabled = self._inference_profile()[0]
             self._render_context()
@@ -2970,6 +2977,7 @@ class ChatWindow(Navigation, QMainWindow):
         self._release_task_access()
         self._restoring = True
         self._clear_messages()
+        self.orchestration.hide()
         self.chat = self.workspace.new_chat(str(self.files.working_root))
         self.active_task = None
         self._task_message = None
@@ -3104,15 +3112,21 @@ class ChatWindow(Navigation, QMainWindow):
         self._checkout_run = None
         self._advance_checkout = False
         self.cancelled = False
+        if self._resume_repository_job(prompt):
+            return
+        route = request_route(prompt, self.conversation)
+        if not self.orchestration.isHidden():
+            if route != "clone" or not fork_spec(prompt):
+                self._add_message("assistant", "Orchestration necesita una orden de clonar y renombrar todas las funciones, una URL de GitHub, las dos carpetas y «Nombre Nuevo». Para conversar, quita Orchestration.")
+                return
+            self._start_clone_request(prompt)
+            return
         if len(prompt) > int(self.context_tokens * 1.5):
             self._add_message(
                 "assistant",
                 "The instruction exceeds the available context. Shorten the prompt or increase the context in Context settings.",
             )
             return
-        if self._resume_repository_job(prompt):
-            return
-        route = request_route(prompt, self.conversation)
         if route == "text":
             self._start_text_request(prompt)
             return
@@ -3133,14 +3147,14 @@ class ChatWindow(Navigation, QMainWindow):
 
     def _resume_repository_job(self, prompt):
         if not re.fullmatch(r"(?i)[\s,¡!¿?.]*(?:(?:ok|ahora|por favor|s[ií])[\s,]+)*"
-                            r"(?:contin[uú]a|reanuda|sigue|continue|resume|haz (?:el )?renombrado)"
+                            r"(?:procede|contin[uú]a|reanuda|sigue|continue|resume|haz (?:el )?renombrado)"
                             r"(?: (?:la tarea|con el renombrado|y d[eé]jalos listos))?[\s.!]*", prompt):
             return False
         for msg in reversed(self.conversation):
             if msg["role"] != "user":
                 continue
             original = msg["content"]
-            if re.match(r"(?i)^(?:ok|ahora|contin[uú]a|reanuda|sigue|resume|continue|haz el renombrado)\b", original) and len(original) < 80:
+            if re.match(r"(?i)^(?:ok|ahora|procede|contin[uú]a|reanuda|sigue|resume|continue|haz el renombrado)[\s.!]*$", original):
                 continue
             try:
                 if request_route(original) != "clone" or not fork_spec(original):
@@ -3150,6 +3164,9 @@ class ChatWindow(Navigation, QMainWindow):
                 if len(repos) != 1 or not root:
                     return False
                 project = root / repos[0].name
+                if not self.orchestration.isHidden() or (not project.exists() and not project.is_symlink()):
+                    self._start_clone_request(original)
+                    return True
                 if self.files.working_root != project or not verified_checkout(project, repos[0]):
                     return False
                 plan = CheckoutPlan(root, repos)
@@ -3309,6 +3326,8 @@ class ChatWindow(Navigation, QMainWindow):
         self._clone_next = None
         try:
             repositories = primary_repositories(prompt)
+            if not self.orchestration.isHidden() and (len(repositories) != 1 or not original_folder(prompt)):
+                raise GitHubCloneError("Indica una URL principal y la carpeta del original en la orden de clonar.")
             if re.search(r"(?i)(?<![\w])[a-z]:(?![\\/])\w", prompt):
                 raise GitHubCloneError("Incomplete Windows path. Include the slash after the drive letter, e.g. E:/OriginalLibraries.")
             try:
@@ -3412,6 +3431,26 @@ class ChatWindow(Navigation, QMainWindow):
         plan = CheckoutPlan(root, repositories)
         pending = plan.pending
         steps = checkout_steps(prompt)
+        if not recorded and not self.orchestration.isHidden():
+            spec = fork_spec(prompt)
+            if not spec or len(plan.targets) != 1:
+                raise GitHubCloneError("Necesito un repositorio y un destino inequívocos.")
+            source = next(iter(plan.targets))
+            brand, target = spec
+            validate_clone_root(target.parent)
+            if not target.parent.is_dir() or target.is_relative_to(source) or source.is_relative_to(target):
+                raise GitHubCloneError(f"Revisa la carpeta de salida {target.parent}. Debe existir fuera del original.")
+            if target.is_relative_to(self.workspace.root) and not target.is_relative_to(self.workspace.projects_dir):
+                raise GitHubCloneError("El destino no puede estar dentro de los chats o respaldos.")
+            if self.access_mode != "full" and QMessageBox.question(
+                    self, "Orchestration",
+                    f"{repositories[0].url}\nOriginal · {source}\nCopia · {target}\n\n"
+                    "¿Autorizar esta tarea completa? Clonar o verificar, copiar, renombrar y verificar sin más confirmaciones. Sin ejecutar scripts, commit ni push.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            plan.orchestration = Fork(source, target, brand, prompt, self.chat["id"]).key()
+            self.orchestration.hide()
         if not pending:
             if not recorded:
                 self.last_prompt = prompt
@@ -3432,7 +3471,7 @@ class ChatWindow(Navigation, QMainWindow):
             skipped_text += "\nSe continuará con los repositorios verificados según el modo de aprobación actual."
         confirmation = CloneConfirmationDialog(len(pending), root, repo_lines, skipped_text, self)
         external = not root.is_relative_to(self.files.working_root or self.workspace.projects_dir)
-        review = self.access_mode != "full" and (recorded or needs_approval(self.access_mode, external=external, clone=True))
+        review = not getattr(plan, "orchestration", None) and self.access_mode != "full" and (recorded or needs_approval(self.access_mode, external=external, clone=True))
         approved = confirmation.exec() == QDialog.DialogCode.Accepted if review else True
         if not approved:
             if recorded:
@@ -3539,6 +3578,8 @@ class ChatWindow(Navigation, QMainWindow):
         if errors:
             summary += "\n\n" + "\n".join(f"- {error}" for error in errors)
         steps = checkout_steps(self.last_prompt)
+        if getattr(plan, "orchestration", None) and not steps:
+            steps = [self.last_prompt]
         if self.cancelled:
             summary += "\n\nSolicitud detenida."
         elif steps and plan.ready:
@@ -3585,7 +3626,9 @@ class ChatWindow(Navigation, QMainWindow):
             units = [(phase, source) for phase in job.phases()]
         else:
             units = list(split_checkouts(steps, plan))
-        self._checkout_run = {"steps": units, "plan": plan, "index": 0, "job": job, "reports": []}
+        automatic = bool(job and getattr(plan, "orchestration", None) == job.key())
+        self._checkout_run = {"steps": units, "plan": plan, "index": 0, "job": job, "reports": [],
+                              "allowed": automatic, "automatic": automatic}
         self._next_checkout_step()
 
     def _start_repository_unit(self, job, phase):
@@ -3829,6 +3872,12 @@ class ChatWindow(Navigation, QMainWindow):
                          or plan.bulk or result.get("_context_truncated") or result.get("_ledger_unit"))
             review = self.access_mode != "full" and (sensitive or needs_approval(
                 self.access_mode, external=external, directory=bool(plan.directory_operation)))
+            run = self._checkout_run
+            if run and run.get("automatic") and run.get("job"):
+                job = run["job"]
+                if ((plan.validation or {}).get("fork_id") == job.key()
+                        and all(p.is_relative_to(job.target) or p == job.source for p in roots)):
+                    review = False
             ledger = self.active_task if result.get("_ledger_unit") else None
             if review:
                 self._show_change_preview(plan, ledger)

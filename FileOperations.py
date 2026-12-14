@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Iterable
 
-SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml",".lock",".mjs",".cjs",".ndjson",".jsonl",".sh",".cpp",".h",".swift",".mdc",".svg",".tsv"}
+SUPPORTED_EXTENSIONS = {".py",".js",".jsx",".ts",".tsx",".mts",".cts",".vue",".astro",".json",".md",".txt",".html",".css",".scss",".yaml",".yml",".toml",".lock",".mjs",".cjs",".ndjson",".jsonl",".sh",".cpp",".h",".swift",".mdc",".svg",".tsv"}
 EXCLUDED_DIRS = {".git","node_modules",".venv","dist","build","LocalWorkspace","data","models","OllamaRuntime", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".cache", "coverage"}
 MAX_FILE_BYTES = 64_000_000
 SUPPORTED_NAMES = {"license", "licence", "notice", "authors", "readme", "changelog", "makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
